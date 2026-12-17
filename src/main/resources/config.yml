@@ -1,0 +1,214 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  Veylock — premium, offline and Bedrock authentication
+#  Made by unknown — https://unknownofc.com/
+#  The same file is used on Velocity and on Paper.
+# ═══════════════════════════════════════════════════════════════════════════
+config-version: 2
+
+# Language of all messages. Veylock ships English (en). To translate, copy messages_en.yml to
+# messages_<code>.yml (for example messages_es.yml) in this folder and set the code here.
+# auto = each player's client language when a matching file exists, otherwise default-language.
+language: en
+default-language: en
+# Language for Bedrock players when language is auto (empty = same rule as Java players)
+bedrock-language: en
+
+# Paper only: auto | standalone | backend
+#   standalone = a single server without proxy
+#   backend    = a server behind the Veylock Velocity proxy (detected automatically from Paper's
+#                velocity forwarding settings when set to auto)
+mode: auto
+debug: false
+
+# ─────────────────────────────── Storage ───────────────────────────────
+storage:
+  # FILE (built in, fast, no setup) | SQLITE | MYSQL | MARIADB
+  type: FILE
+  mysql:
+    host: localhost
+    port: 3306
+    database: veylock
+    username: root
+    password: ""
+    parameters: "useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8"
+    pool-size: 4
+  table-prefix: "veylock_"
+  # Download the JDBC driver from Maven Central (checksum verified) when the server has none
+  download-drivers: true
+
+# ─────────────────────────────── Premium ───────────────────────────────
+premium:
+  # true  = premium players are detected and verified by Mojang automatically (no /login)
+  # false = everyone uses a password; premium players can opt in with /premium
+  auto-login: true
+
+  # Optional add-on for a single Paper server WITHOUT Velocity: Minecraft itself asks Mojang to verify
+  # premium players on this server. Needs online-mode=false and spigot.yml "bungeecord: false".
+  # Restart required. If it cannot work on the server version it stays off and premium accounts keep
+  # using a password (nothing is left open).
+  verify-without-proxy: false
+
+  # UUID given to NEW premium accounts:
+  #   OFFLINE = the same UUID an offline-mode server uses (keeps existing player data)  <- recommended
+  #   MOJANG  = the official Mojang UUID (new servers, or Floodgate account linking)
+  # Existing accounts never change their UUID.
+  uuid-mode: OFFLINE
+
+  # Clients send the UUID of their account. A real premium client always sends its own Mojang UUID,
+  # so a premium name with another UUID is an offline client and is never sent to Mojang.
+  client-uuid-hint: true
+
+  # Only used when names.offline-prefix is disabled:
+  # may an offline player use a name that belongs to a premium account that never joined?
+  allow-cracked-on-premium-names: true
+
+  # After a failed Mojang verification, joining again within this time continues as an offline player
+  second-attempt-seconds: 180
+
+  # Only used when names.offline-prefix is disabled: the real premium owner can reclaim a name
+  # registered by an offline player (/premium while not logged in)
+  allow-name-claim: true
+
+  # When Mojang's API does not answer: CRACKED = join as offline player | DENY = "try again later"
+  # (registered premium accounts never need the API)
+  on-api-failure: CRACKED
+
+  lookup-cache-minutes: 360
+  negative-cache-minutes: 30
+
+# ─────────────────────────────── Bedrock (Geyser + Floodgate) ───────────────────────────────
+bedrock:
+  # Bedrock players are verified by Xbox Live through Floodgate and log in automatically
+  auto-login: true
+
+# ─────────────────────────────── Offline players ───────────────────────────────
+cracked:
+  # Rejoining from the same address within this time logs in without a password (0 = never).
+  # Never used for shared addresses (LAN, playit.gg, a Geyser on the same machine...).
+  session-minutes: 30
+  # Require the exact capitalisation of the registered name
+  strict-name-case: false
+
+login:
+  timeout-seconds: 90
+  max-attempts: 5
+  lockout-after-kicks: 3
+  lockout-minutes: 10
+  reminder-seconds: 10
+
+register:
+  confirm-password: true
+  min-password-length: 6
+  max-password-length: 64
+  # 0 = unlimited (never applied to shared addresses)
+  max-accounts-per-ip: 3
+  blocked-passwords:
+    - "123456"
+    - "1234567"
+    - "12345678"
+    - "123456789"
+    - "1234567890"
+    - "password"
+    - "qwerty"
+    - "111111"
+    - "000000"
+    - "abc123"
+    - "minecraft"
+    - "112233"
+    - "123123"
+
+# ─────────────────────────────── Names ───────────────────────────────
+names:
+  # Allowed Java names (what players type in their launcher)
+  regex: "^[a-zA-Z0-9_]{3,16}$"
+
+  # Offline (non-premium) players get a prefix in front of their name, for example "+Steve".
+  # A premium "Steve" and an offline "Steve" can then both play, each with their own account,
+  # UUID, inventory and permissions, and everybody can see who is who.
+  # Allowed prefix characters: + - .  (1 to 3 of them). Names are limited to 16 characters,
+  # so with "+" offline names can be up to 15 characters.
+  # Keep it different from Floodgate's username-prefix (Floodgate uses "." by default).
+  # Existing offline accounts are moved under the prefix on their next login (UUID and data kept).
+  offline-prefix:
+    enabled: true
+    prefix: "+"
+
+  # Refuse NEW offline names that look like an existing one in Minecraft's font (I, l and 1; O and 0),
+  # for example "AIi" or "A1i" when "Ali" exists. Premium names (proven by Mojang) are never blocked.
+  block-lookalikes: true
+
+# ─────────────────────────────── Email (link + password recovery) ───────────────────────────────
+email:
+  # Players link an email with /email add, prove it with a code sent to that address,
+  # and can reset a forgotten password with /email recover.
+  enabled: false
+  smtp:
+    host: ""            # e.g. smtp.gmail.com (use an app password), smtp.office365.com, your own server
+    port: 587
+    security: STARTTLS  # STARTTLS (port 587) | SSL (port 465) | NONE (only for a local relay)
+    username: ""
+    password: ""
+  from-address: ""      # e.g. no-reply@yourserver.com
+  from-name: "Minecraft Server"
+  server-name: "our Minecraft server"
+  code-minutes: 10
+  max-accounts-per-email: 3
+
+# ─────────────────────────────── Discord linking ───────────────────────────────
+discord:
+  # 1. Create a bot at https://discord.com/developers/applications and copy its token.
+  # 2. Invite it with the "bot" and "applications.commands" scopes (no special permissions needed).
+  # 3. Players type /discord link in game and /link <code> in Discord.
+  enabled: false
+  bot-token: ""
+  # Server (guild) id for the /link and /unlink commands (they appear instantly there).
+  # Empty = global commands.
+  guild-id: ""
+  code-minutes: 10
+  max-accounts-per-discord: 1
+
+# ─────────────────────────────── Admin notifications ───────────────────────────────
+# Sent to online players with the permission veylock.notify
+notifications:
+  lockouts: true
+  look-alike-names: true
+  name-changes: true
+  registrations: false
+  premium-verification: true
+  password-recovery: true
+
+# ─────────────────────────────── Security & performance ───────────────────────────────
+security:
+  bcrypt-cost: 10       # 10 = about 60 ms per password
+  hash-threads: 2       # maximum CPU threads used for password hashing (protects the CPU from floods)
+  max-joins-per-ip-per-minute: 12
+
+# ─────────────────────────────── Velocity only ───────────────────────────────
+proxy:
+  # Auth (limbo) server(s) for players that are not logged in yet, e.g. ["auth"].
+  # Empty = players wait frozen on the normal server (Veylock must be installed on every backend).
+  auth-servers: []
+  # Where players go after logging in (empty = Velocity's normal "try" order)
+  after-login-server: ""
+  block-server-switch-before-login: true
+  # A not-logged-in player sent to a backend without Veylock is kicked (misconfiguration guard)
+  backend-check-seconds: 6
+
+# ─────────────────────────────── Paper behind Velocity ───────────────────────────────
+backend:
+  # Copy the content of the proxy file plugins/veylock/proxy-secret.txt here
+  proxy-secret: ""
+  state-timeout-seconds: 15
+
+# ─────────────────────────────── Login screen (Paper) ───────────────────────────────
+lock:
+  blindness: true
+  title: true
+  bossbar: true
+  hide-from-others: false
+  protect-from-damage: true
+
+# ─────────────────────────────── Command aliases ───────────────────────────────
+commands:
+  login: [login, l, log]
+  register: [register, reg]

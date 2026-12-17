@@ -1,0 +1,1 @@
+{"id":"veylock","name":"Veylock","version":"1.0.0","description":"Premium, offline and Bedrock authentication with permanent UUIDs","url":"https://unknownofc.com/","authors":["unknown"],"dependencies":[{"id":"floodgate","optional":true},{"id":"geyser","optional":true}],"main":"com.unknownofc.veylock.velocity.VeylockVelocity"}

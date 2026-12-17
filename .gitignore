@@ -1,0 +1,9 @@
+build/
+libs/
+test-libs/
+*.class
+*.log
+.idea/
+*.iml
+.vscode/
+.DS_Store

@@ -1,0 +1,157 @@
+name: Veylock
+version: '1.0.0'
+main: com.unknownofc.veylock.paper.VeylockPaper
+api-version: '26.1'
+description: Premium, offline and Bedrock authentication with permanent UUIDs
+authors: [unknown]
+website: https://unknownofc.com/
+softdepend: [floodgate, Geyser-Spigot, PlaceholderAPI]
+commands:
+  login:
+    description: Log in to your account
+    aliases: [l, log]
+    usage: /login <password>
+    permission: veylock.command.login
+  register:
+    description: Create your account
+    aliases: [reg]
+    usage: /register <password> <password>
+    permission: veylock.command.register
+  changepassword:
+    description: Change your password
+    aliases: [changepass]
+    usage: /changepassword <old> <new>
+    permission: veylock.command.changepassword
+  logout:
+    description: Log out
+    permission: veylock.command.logout
+  unregister:
+    description: Delete your account
+    usage: /unregister <password>
+    permission: veylock.command.unregister
+  premium:
+    description: Enable premium auto-login for your account
+    permission: veylock.command.premium
+  cracked:
+    description: Switch a premium account to password login
+    permission: veylock.command.cracked
+  email:
+    description: Link an email to your account and recover your password
+    usage: /email <add|verify|show|remove|recover|reset>
+    permission: veylock.command.email
+  discord:
+    description: Link your Discord account
+    usage: /discord <link|unlink|status>
+    permission: veylock.command.discord
+  veylock:
+    description: Veylock administration
+    aliases: [vlock]
+permissions:
+  veylock.admin:
+    description: Every administrative command and the admin notifications
+    default: op
+    children:
+      veylock.notify: true
+      veylock.admin.info: true
+      veylock.admin.lookup: true
+      veylock.admin.stats: true
+      veylock.admin.setpassword: true
+      veylock.admin.unregister: true
+      veylock.admin.forcelogin: true
+      veylock.admin.setpremium: true
+      veylock.admin.setcracked: true
+      veylock.admin.rename: true
+      veylock.admin.release: true
+      veylock.admin.unlock: true
+      veylock.admin.email: true
+      veylock.admin.discord: true
+      veylock.admin.import: true
+      veylock.admin.reload: true
+  veylock.notify:
+    description: Receive admin notifications (lockouts, refused names, renamed accounts, password resets)
+    default: op
+  veylock.admin.info:
+    description: /veylock info
+    default: op
+  veylock.admin.lookup:
+    description: /veylock lookup
+    default: op
+  veylock.admin.stats:
+    description: /veylock stats
+    default: op
+  veylock.admin.setpassword:
+    description: /veylock setpassword
+    default: op
+  veylock.admin.unregister:
+    description: /veylock unregister
+    default: op
+  veylock.admin.forcelogin:
+    description: /veylock forcelogin
+    default: op
+  veylock.admin.setpremium:
+    description: /veylock setpremium
+    default: op
+  veylock.admin.setcracked:
+    description: /veylock setcracked
+    default: op
+  veylock.admin.rename:
+    description: /veylock rename
+    default: op
+  veylock.admin.release:
+    description: /veylock release
+    default: op
+  veylock.admin.unlock:
+    description: /veylock unlock
+    default: op
+  veylock.admin.email:
+    description: /veylock email
+    default: op
+  veylock.admin.discord:
+    description: /veylock discord
+    default: op
+  veylock.admin.import:
+    description: /veylock import
+    default: op
+  veylock.admin.reload:
+    description: /veylock reload
+    default: op
+  veylock.command.*:
+    description: Every player command
+    default: true
+    children:
+      veylock.command.login: true
+      veylock.command.register: true
+      veylock.command.changepassword: true
+      veylock.command.logout: true
+      veylock.command.unregister: true
+      veylock.command.premium: true
+      veylock.command.cracked: true
+      veylock.command.email: true
+      veylock.command.discord: true
+  veylock.command.login:
+    description: /login
+    default: true
+  veylock.command.register:
+    description: /register
+    default: true
+  veylock.command.changepassword:
+    description: /changepassword
+    default: true
+  veylock.command.logout:
+    description: /logout
+    default: true
+  veylock.command.unregister:
+    description: /unregister
+    default: true
+  veylock.command.premium:
+    description: /premium
+    default: true
+  veylock.command.cracked:
+    description: /cracked
+    default: true
+  veylock.command.email:
+    description: /email
+    default: true
+  veylock.command.discord:
+    description: /discord
+    default: true
