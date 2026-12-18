@@ -23,7 +23,7 @@ Official builds are only published here:
 |---|---|
 | **Modrinth** | <https://modrinth.com/plugin/veylock> |
 | **GitHub Releases** | [Releases](../../releases) |
-| **Website** | <https://unknownofc.com/> |
+| **Website** | <https://unknownofc.com/veylock> |
 
 Copies from any other site are not made by me and may be modified or unsafe. An authentication plugin sees every password on your server, so only download it from the links above, or build it yourself from this repository.
 
