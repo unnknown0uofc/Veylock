@@ -21,9 +21,10 @@ Official builds are only published here:
 
 | Where | Link |
 |---|---|
-| **Modrinth** | <https://modrinth.com/plugin/veylock> |
-| **GitHub Releases** | [Releases](../../releases) |
-| **Website** | <https://unknownofc.com/veylock> |
+| [GitHub Releases](../../releases) | Every version with its changelog |
+| [unknownofc.com](https://unknownofc.com/veylock) | The author's website |
+| [Spigotmc](https://www.spigotmc.org/resources/veylock.141650/) |  Spigotmc download page |
+| [Modrinth](https://modrinth.com/plugin/veylock) | Modrinth download page (soon) |
 
 Copies from any other site are not made by me and may be modified or unsafe. An authentication plugin sees every password on your server, so only download it from the links above, or build it yourself from this repository.
 
