@@ -128,6 +128,19 @@ public final class ConfigNode {
         return out;
     }
 
+    public Map<String, String> getStringMap(String path) {
+        Object v = raw(path);
+        Map<String, String> out = new LinkedHashMap<>();
+        if (v instanceof Map<?, ?> m) {
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null && !(e.getValue() instanceof Map) && !(e.getValue() instanceof List)) {
+                    out.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+                }
+            }
+        }
+        return out;
+    }
+
     public Map<String, String> flatten() {
         Map<String, String> out = new LinkedHashMap<>();
         flattenInto("", defaults, out);

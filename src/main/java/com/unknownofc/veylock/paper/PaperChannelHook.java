@@ -2,23 +2,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.unknownofc.veylock.paper;
 
+import com.unknownofc.veylock.bukkit.ConnectionHook;
 import io.netty.channel.Channel;
 import io.papermc.paper.network.ChannelInitializeListenerHolder;
 import net.kyori.adventure.key.Key;
 
 import java.util.function.Consumer;
 
-final class PaperChannelHook {
-    private static final Key KEY = Key.key("veylock", "premium_gate");
-
-    private PaperChannelHook() {
+final class PaperChannelHook implements ConnectionHook {
+    @Override
+    public void add(String name, Consumer<Channel> onNewConnection) {
+        ChannelInitializeListenerHolder.addListener(Key.key("veylock", name), onNewConnection::accept);
     }
 
-    static void register(Consumer<Channel> onNewConnection) {
-        ChannelInitializeListenerHolder.addListener(KEY, onNewConnection::accept);
-    }
-
-    static void unregister() {
-        ChannelInitializeListenerHolder.removeListener(KEY);
+    @Override
+    public void remove(String name) {
+        ChannelInitializeListenerHolder.removeListener(Key.key("veylock", name));
     }
 }

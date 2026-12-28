@@ -48,18 +48,25 @@ final class BackendBridge implements PluginMessageListener, Listener, VeylockApi
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onJoin(PlayerJoinEvent e) {
-        Player p = e.getPlayer();
+        onJoin(e.getPlayer());
+    }
+
+    void onJoin(Player p) {
         lock.onJoin(p);
         BridgeProtocol.State known = states.get(p.getUniqueId());
-        if (known != null && known.authenticated()) return;
+        if (known != null && known.authenticated()) {
+            lock.welcome(p);
+            return;
+        }
         lock.lock(p, false);
+        lock.settle(p, true);
         waitingSince.put(p.getUniqueId(), System.currentTimeMillis());
         request(p);
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onQuitEarly(PlayerQuitEvent e) {
-        lock.unlock(e.getPlayer());
+        lock.leave(e.getPlayer());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -94,11 +101,26 @@ final class BackendBridge implements PluginMessageListener, Listener, VeylockApi
             request(player);
         }
         if (st.authenticated()) {
-            if (lock.isLocked(player.getUniqueId())) lock.unlock(player);
-            if (previous == null || !previous.authenticated()) plugin.fireLoginEvent(player, st.type(), st.method());
-        } else if (!lock.isLocked(player.getUniqueId())) {
-            lock.lock(player, true);
+            if (lock.isLocked(player.getUniqueId())) plugin.unlockAndAnnounce(player);
+            else lock.welcome(player);
+            if (previous == null || !previous.authenticated()) plugin.loggedIn(player, st.type(), st.method(), st.fresh() || previous != null);
+        } else if (previous == null || previous.authenticated()) {
+            plugin.lockWaiting(player);
+            player.updateCommands();
+        } else {
+            lock.refresh(player);
         }
+    }
+
+    boolean waiting(UUID id) {
+        BridgeProtocol.State s = states.get(id);
+        return s != null && !s.authenticated();
+    }
+
+    private String stage(Player p) {
+        BridgeProtocol.State s = states.get(p.getUniqueId());
+        String stage = s == null ? "login" : s.stage();
+        return stage.equals("register") || stage.equals("2fa") || stage.equals("2fa-setup") ? stage : "login";
     }
 
     void tick() {
@@ -114,9 +136,9 @@ final class BackendBridge implements PluginMessageListener, Listener, VeylockApi
             if (now - e.getValue() > timeout) {
                 waitingSince.remove(e.getKey());
                 plugin.getLogger().warning(p.getName() + " was disconnected: no login state from the Veylock proxy (is Veylock installed on Velocity with the same proxy-secret?)");
-                p.kick(Text.parse(plugin.messageFor(p, "kick-proxy-timeout")));
+                plugin.tasks().player(p, () -> p.kick(Text.parse(plugin.messageFor(p, "kick-proxy-timeout"))));
             } else {
-                request(p);
+                plugin.tasks().player(p, () -> request(p));
             }
         }
     }
@@ -124,18 +146,28 @@ final class BackendBridge implements PluginMessageListener, Listener, VeylockApi
     LockManager.Visuals visuals() {
         return new LockManager.Visuals() {
             @Override
+            public String look(Player p) {
+                return states.containsKey(p.getUniqueId()) ? stage(p) : "waiting";
+            }
+
+            @Override
             public String title(Player p) {
-                return plugin.messageFor(p, "title-login");
+                return plugin.messageFor(p, "title-" + stage(p));
             }
 
             @Override
             public String subtitle(Player p) {
-                return plugin.messageFor(p, waitingSince.containsKey(p.getUniqueId()) ? "lock-waiting" : "subtitle-login");
+                return plugin.messageFor(p, states.containsKey(p.getUniqueId()) ? "subtitle-" + stage(p) : "lock-waiting");
             }
 
             @Override
             public String bossbar(Player p) {
-                return plugin.messageFor(p, "lock-waiting");
+                return subtitle(p);
+            }
+
+            @Override
+            public String actionbar(Player p) {
+                return subtitle(p);
             }
 
             @Override

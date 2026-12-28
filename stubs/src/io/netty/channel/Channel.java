@@ -6,4 +6,6 @@ public interface Channel extends AttributeMap, ChannelOutboundInvoker, Comparabl
   boolean isActive();
   SocketAddress remoteAddress();
   ChannelPipeline pipeline();
+  EventLoop eventLoop();
+  Channel read();
 }

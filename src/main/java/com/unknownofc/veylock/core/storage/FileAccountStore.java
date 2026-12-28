@@ -148,8 +148,19 @@ public final class FileAccountStore implements AccountStore {
     }
 
     @Override
+    public synchronized List<Account> findByAddress(String ip, int limit) {
+        List<Account> out = new ArrayList<>();
+        if (ip == null) return out;
+        for (Account a : byId.values()) {
+            if (ip.equals(a.lastIp) || ip.equals(a.registerIp)) out.add(a.copy());
+        }
+        out.sort(Comparator.comparingLong((Account a) -> a.lastLoginAt).reversed());
+        return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
+    }
+
+    @Override
     public synchronized int countByRegisterIp(String ip) {
-        return ip == null ? 0 : registerIpCount.getOrDefault(ip, 0);
+        return ip == null ? 0 : registerIpCount.getOrDefault(Account.network(ip), 0);
     }
 
     @Override
@@ -219,7 +230,7 @@ public final class FileAccountStore implements AccountStore {
         if (a.nameLower != null) byName.put(a.nameLower, a.id);
         byServerUuid.put(a.serverUuid, a.id);
         if (a.premiumUuid != null) byPremiumUuid.put(a.premiumUuid, a.id);
-        if (a.registerIp != null) registerIpCount.merge(a.registerIp, 1, Integer::sum);
+        if (a.registerIp != null) registerIpCount.merge(Account.network(a.registerIp), 1, Integer::sum);
         if (a.email != null) emailCount.merge(a.email.toLowerCase(java.util.Locale.ROOT), 1, Integer::sum);
         if (a.discordId != null) byDiscord.computeIfAbsent(a.discordId, k -> new java.util.HashSet<>()).add(a.id);
         if (a.id >= nextId) nextId = a.id + 1;
@@ -229,7 +240,7 @@ public final class FileAccountStore implements AccountStore {
         if (a.nameLower != null) byName.remove(a.nameLower, a.id);
         byServerUuid.remove(a.serverUuid, a.id);
         if (a.premiumUuid != null) byPremiumUuid.remove(a.premiumUuid, a.id);
-        if (a.registerIp != null) registerIpCount.computeIfPresent(a.registerIp, (k, v) -> v <= 1 ? null : v - 1);
+        if (a.registerIp != null) registerIpCount.computeIfPresent(Account.network(a.registerIp), (k, v) -> v <= 1 ? null : v - 1);
         if (a.email != null) emailCount.computeIfPresent(a.email.toLowerCase(java.util.Locale.ROOT), (k, v) -> v <= 1 ? null : v - 1);
         if (a.discordId != null) {
             java.util.Set<Long> ids = byDiscord.get(a.discordId);
@@ -313,6 +324,7 @@ public final class FileAccountStore implements AccountStore {
         m.put("li", a.lastIp);
         if (a.email != null) m.put("em", a.email);
         if (a.discordId != null) m.put("dc", a.discordId);
+        if (!a.extras().isEmpty()) m.put("ex", a.extras());
         return m;
     }
 
@@ -334,6 +346,7 @@ public final class FileAccountStore implements AccountStore {
         a.lastIp = Json.str(m, "li");
         a.email = Json.str(m, "em");
         a.discordId = Json.str(m, "dc");
+        if (m.get("ex") instanceof Map<?, ?> ex) a.extras(Json.object(ex));
         if (a.name == null) a.name = a.nameLower != null ? a.nameLower : "?";
         return a;
     }

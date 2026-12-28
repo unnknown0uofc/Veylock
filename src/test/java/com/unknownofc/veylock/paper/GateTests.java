@@ -4,6 +4,8 @@ package com.unknownofc.veylock.paper;
 
 import com.unknownofc.veylock.api.AccountType;
 import com.unknownofc.veylock.api.AuthState;
+import com.unknownofc.veylock.bukkit.LoginRefusal;
+import com.unknownofc.veylock.bukkit.PremiumGate;
 import com.unknownofc.veylock.core.auth.AuthService;
 import com.unknownofc.veylock.core.auth.ProfileResolution;
 import com.unknownofc.veylock.core.auth.TestSupport;
@@ -16,8 +18,11 @@ import io.netty.util.AttributeKey;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.login.ClientboundHelloPacket;
 import net.minecraft.network.protocol.login.ClientboundKeyPacket;
+import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
+import org.bukkit.craftbukkit.FakeCraftServer;
+import org.bukkit.craftbukkit.util.CraftChatMessage;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -80,10 +85,10 @@ public class GateTests {
         auth = TestSupport.directService(tmp.resolve("auth"),
                 "security:\n  bcrypt-cost: 8\n  max-joins-per-ip-per-minute: 0\nregister:\n  max-accounts-per-ip: 0\n");
         auth.standalone(false);
-        LoginInternals nms = LoginInternals.resolve(SERVER, GateTests.class.getClassLoader());
+        LoginInternals nms = LoginInternals.resolve(SERVER, GateTests.class.getClassLoader(), null);
         check(nms.describe().contains("ClientboundHelloPacket") && nms.describe().contains("ClientboundKeyPacket"),
                 "both encryption request shapes (<=26.3 and 26.4) recognised");
-        gate = new PremiumGate(auth, nms, TestSupport.log());
+        gate = new PremiumGate(auth, nms, TestSupport.log(), new PaperChannelHook());
 
         testPipelinePlacement();
         testPremiumAutoLogin();
@@ -99,6 +104,7 @@ public class GateTests {
         testRealAddress();
         testFlipIsolationUnderLoad();
         testOfflinePrefixGate(tmp);
+        testRejoinHint(tmp);
         testFlagReaders();
 
         check(!SERVER.usesAuthentication(), "server is back in offline mode at the end");
@@ -152,6 +158,38 @@ public class GateTests {
         check(!c.ch.pipeline().names().contains(PremiumGate.HANDLER_NAME), "gate removed from the connection after the check");
         check(gate.check(c.remote, "Notch", notch).kind() == PremiumGate.Verdict.Kind.MISSING, "a record can be used only once");
         c.ch.finishAndReleaseAll();
+    }
+
+    static ClientboundLoginDisconnectPacket refused(Conn c, String reason) {
+        c.ch.releaseOutbound();
+        c.ch.writeOutbound(new ClientboundLoginDisconnectPacket(new CraftChatMessage.Line(reason)));
+        return c.ch.readOutbound();
+    }
+
+    static void testRejoinHint(Path tmp) throws Exception {
+        System.out.println("== hint for offline players with a premium name");
+        String vanilla = "translation{key='multiplayer.disconnect.unverified_username', args=[]}";
+        PremiumGate saved = gate;
+        AuthService prefixed = TestSupport.directService(tmp.resolve("hint"), "names:\n  offline-prefix:\n    enabled: true\n    prefix: '+'\nsecurity:\n  max-joins-per-ip-per-minute: 0\n");
+        gate = new PremiumGate(prefixed, LoginInternals.resolve(SERVER, GateTests.class.getClassLoader(), null), TestSupport.log(), new PaperChannelHook());
+        LoginRefusal packets = LoginRefusal.find(new FakeCraftServer(), "net.minecraft.network.protocol.login.PacketLoginOutDisconnect", "net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket");
+        check(packets != null, "hint: the refusal packet is found");
+        gate.explain(packets, login -> "join again as +" + login.typedName);
+        UUID owner = UUID.randomUUID();
+        TestSupport.premium("HintName", owner);
+        Conn first = open("203.0.113.77");
+        hello(first, "HintName", null);
+        check(Boolean.TRUE.equals(first.listener().authFlagSeenInHello), "hint: the first try goes to Mojang");
+        check(refused(first, vanilla).reason().text().equals("join again as +HintName"), "hint: a failed check explains how to join");
+        check(refused(first, "You are banned").reason().text().equals("You are banned"), "hint: other reasons stay as they are");
+        Conn second = open("203.0.113.77");
+        hello(second, "HintName", null);
+        check(Boolean.FALSE.equals(second.listener().authFlagSeenInHello), "hint: the second try joins as an offline player");
+        check(refused(second, vanilla).reason().text().equals(vanilla), "hint: nothing changes for offline logins");
+        check(LoginRefusal.find(new Object(), "nothing") == null, "hint: missing on unknown servers, the server's own text stays");
+        first.ch.finishAndReleaseAll();
+        second.ch.finishAndReleaseAll();
+        gate = saved;
     }
 
     static void testCrackedPlayer() throws Exception {
@@ -224,7 +262,7 @@ public class GateTests {
         AuthService strict = TestSupport.directService(Files.createTempDirectory("veylock-strict"),
                 "premium:\n  allow-cracked-on-premium-names: false\nsecurity:\n  max-joins-per-ip-per-minute: 0\n");
         strict.standalone(false);
-        PremiumGate strictGate = new PremiumGate(strict, LoginInternals.resolve(SERVER, GateTests.class.getClassLoader()), TestSupport.log());
+        PremiumGate strictGate = new PremiumGate(strict, LoginInternals.resolve(SERVER, GateTests.class.getClassLoader(), null), TestSupport.log(), new PaperChannelHook());
         PremiumGate saved = gate;
         gate = strictGate;
         Conn s = open("198.51.100.32");
@@ -304,7 +342,7 @@ public class GateTests {
 
         check(gate.check(new InetSocketAddress("192.0.2.99", 1234), "Nobody", UUID.randomUUID()).kind() == PremiumGate.Verdict.Kind.MISSING,
                 "connection that never passed the gate => refused");
-        check(gate.check(null, "Nobody", UUID.randomUUID()).kind() == PremiumGate.Verdict.Kind.MISSING, "unknown address => refused");
+        check(gate.check((java.net.SocketAddress) null, "Nobody", UUID.randomUUID()).kind() == PremiumGate.Verdict.Kind.MISSING, "unknown address => refused");
     }
 
     static void testBedrockPassthrough() throws Exception {
@@ -440,7 +478,7 @@ public class GateTests {
                 "security:\n  bcrypt-cost: 8\n  max-joins-per-ip-per-minute: 0\nregister:\n  max-accounts-per-ip: 0\nnames:\n  offline-prefix:\n    enabled: true\n");
         prefixed.standalone(false);
         PremiumGate saved = gate;
-        gate = new PremiumGate(prefixed, LoginInternals.resolve(SERVER, GateTests.class.getClassLoader()), TestSupport.log());
+        gate = new PremiumGate(prefixed, LoginInternals.resolve(SERVER, GateTests.class.getClassLoader(), null), TestSupport.log(), new PaperChannelHook());
         UUID owner = UUID.fromString("77777777-1111-4222-8333-444455556666");
         TestSupport.premium("PrefAli", owner);
         Conn real = open("203.0.113.160");
@@ -464,14 +502,14 @@ public class GateTests {
     static void testFlagReaders() throws Exception {
         System.out.println("== server switch access + encryption request flag readers");
         FakeServerNoSetter noSetter = new FakeServerNoSetter();
-        LoginInternals viaField = LoginInternals.resolve(noSetter, GateTests.class.getClassLoader());
+        LoginInternals viaField = LoginInternals.resolve(noSetter, GateTests.class.getClassLoader(), null);
         viaField.setUsesAuthentication(true);
         boolean on = noSetter.usesAuthentication();
         viaField.setUsesAuthentication(false);
         check(on && !noSetter.usesAuthentication(), "switch works through the private field when there is no setter");
         boolean refused = false;
         try {
-            LoginInternals.resolve(new FakeServerBroken(), GateTests.class.getClassLoader());
+            LoginInternals.resolve(new FakeServerBroken(), GateTests.class.getClassLoader(), null);
         } catch (IllegalStateException expected) {
             refused = true;
         }

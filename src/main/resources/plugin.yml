@@ -1,11 +1,12 @@
 name: Veylock
-version: '1.0.0'
+version: '1.2.0'
 main: com.unknownofc.veylock.paper.VeylockPaper
-api-version: '26.1'
+api-version: '1.19'
+folia-supported: true
 description: Premium, offline and Bedrock authentication with permanent UUIDs
 authors: [unknown]
 website: https://unknownofc.com/
-softdepend: [floodgate, Geyser-Spigot, PlaceholderAPI]
+softdepend: [floodgate, Geyser-Spigot, PlaceholderAPI, LuckPerms, ViaVersion]
 commands:
   login:
     description: Log in to your account
@@ -43,6 +44,14 @@ commands:
     description: Link your Discord account
     usage: /discord <link|unlink|status>
     permission: veylock.command.discord
+  2fa:
+    description: Protect your account with two-factor login
+    aliases: [twofactor]
+    usage: /2fa <setup|confirm|discord|email|off|codes|status>
+    permission: veylock.command.2fa
+  account:
+    description: Manage your account
+    permission: veylock.command.account
   veylock:
     description: Veylock administration
     aliases: [vlock]
@@ -55,6 +64,7 @@ permissions:
       veylock.admin.info: true
       veylock.admin.lookup: true
       veylock.admin.stats: true
+      veylock.admin.register: true
       veylock.admin.setpassword: true
       veylock.admin.unregister: true
       veylock.admin.forcelogin: true
@@ -63,6 +73,8 @@ permissions:
       veylock.admin.rename: true
       veylock.admin.release: true
       veylock.admin.unlock: true
+      veylock.admin.alts: true
+      veylock.admin.2fa: true
       veylock.admin.email: true
       veylock.admin.discord: true
       veylock.admin.import: true
@@ -78,6 +90,9 @@ permissions:
     default: op
   veylock.admin.stats:
     description: /veylock stats
+    default: op
+  veylock.admin.register:
+    description: /veylock register
     default: op
   veylock.admin.setpassword:
     description: /veylock setpassword
@@ -102,6 +117,12 @@ permissions:
     default: op
   veylock.admin.unlock:
     description: /veylock unlock
+    default: op
+  veylock.admin.alts:
+    description: /veylock alts
+    default: op
+  veylock.admin.2fa:
+    description: /veylock 2fa
     default: op
   veylock.admin.email:
     description: /veylock email
@@ -128,6 +149,8 @@ permissions:
       veylock.command.cracked: true
       veylock.command.email: true
       veylock.command.discord: true
+      veylock.command.2fa: true
+      veylock.command.account: true
   veylock.command.login:
     description: /login
     default: true
@@ -155,3 +178,12 @@ permissions:
   veylock.command.discord:
     description: /discord
     default: true
+  veylock.command.2fa:
+    description: /2fa
+    default: true
+  veylock.command.account:
+    description: /account
+    default: true
+  veylock.2fa.required:
+    description: Must turn on two-factor login before playing (give it to your staff)
+    default: false

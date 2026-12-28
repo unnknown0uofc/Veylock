@@ -1,0 +1,19 @@
+modLoader = "@FORGE_LOADER@"
+loaderVersion = "[1,)"
+license = "GPL-3.0-only"
+
+[[mods]]
+modId = "veylock"
+version = "1.2.0"
+displayName = "Veylock"
+displayURL = "https://unknownofc.com/"
+authors = "unknown"
+description = "Premium, offline and Bedrock authentication with permanent UUIDs"
+displayTest = "IGNORE_ALL_VERSION"
+
+[[dependencies.veylock]]
+modId = "minecraft"
+mandatory = true
+versionRange = "@FORGE_MINECRAFT@"
+ordering = "NONE"
+side = "SERVER"

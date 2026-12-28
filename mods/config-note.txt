@@ -1,0 +1,8 @@
+# ┌─────────────────────────────────────────────────────────────────────────┐
+#   Mod for Fabric, NeoForge and Forge
+#   Players wait outside the world until they are logged in, and premium
+#   players are always verified with Mojang. That is why these options do
+#   nothing here: premium.verify-without-proxy, login.window, proxy, backend,
+#   links, and in lock: blindness, sounds, hide-location, location,
+#   delay-join-message, hide-from-others and protect-from-damage.
+# └─────────────────────────────────────────────────────────────────────────┘

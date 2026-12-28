@@ -9,4 +9,10 @@ public interface Player extends HumanEntity, OfflinePlayer, PluginMessageRecipie
   void hidePlayer(Plugin plugin, Player player);
   void showPlayer(Plugin plugin, Player player);
   Locale locale();
+  java.net.InetSocketAddress getAddress();
+  io.papermc.paper.connection.PlayerGameConnection getConnection();
+  boolean performCommand(String command);
+  void updateCommands();
+  void updateInventory();
+  boolean isOp();
 }

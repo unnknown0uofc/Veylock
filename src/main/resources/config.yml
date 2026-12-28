@@ -1,9 +1,10 @@
 # ═══════════════════════════════════════════════════════════════════════════
 #  Veylock — premium, offline and Bedrock authentication
 #  Made by unknown — https://unknownofc.com/
-#  The same file is used on Velocity and on Paper.
+#  The same file is used on every platform (Velocity, Paper, Purpur, Folia, ...).
+#  When Veylock is updated, new options are added here and your values are kept.
 # ═══════════════════════════════════════════════════════════════════════════
-config-version: 2
+config-version: 3
 
 # Language of all messages. Veylock ships English (en). To translate, copy messages_en.yml to
 # messages_<code>.yml (for example messages_es.yml) in this folder and set the code here.
@@ -13,11 +14,13 @@ default-language: en
 # Language for Bedrock players when language is auto (empty = same rule as Java players)
 bedrock-language: en
 
-# Paper only: auto | standalone | backend
+# Game servers only: auto | standalone | backend
 #   standalone = a single server without proxy
 #   backend    = a server behind the Veylock Velocity proxy (detected automatically from Paper's
 #                velocity forwarding settings when set to auto)
 mode: auto
+# Look for new Veylock versions on GitHub twice a day and tell admins (nothing is downloaded)
+update-check: true
 debug: false
 
 # ─────────────────────────────── Storage ───────────────────────────────
@@ -42,7 +45,7 @@ premium:
   # false = everyone uses a password; premium players can opt in with /premium
   auto-login: true
 
-  # Optional add-on for a single Paper server WITHOUT Velocity: Minecraft itself asks Mojang to verify
+  # Optional add-on for a single server WITHOUT Velocity: Minecraft itself asks Mojang to verify
   # premium players on this server. Needs online-mode=false and spigot.yml "bungeecord: false".
   # Restart required. If it cannot work on the server version it stays off and premium accounts keep
   # using a password (nothing is left open).
@@ -56,7 +59,18 @@ premium:
 
   # Clients send the UUID of their account. A real premium client always sends its own Mojang UUID,
   # so a premium name with another UUID is an offline client and is never sent to Mojang.
+  # Clients older than 1.19.1 send no UUID: they are always checked with Mojang.
   client-uuid-hint: true
+
+  # A premium player whose game crashed can join again at once: after Mojang verified them,
+  # their old connection is closed instead of answering "already online".
+  allow-reconnect: true
+
+  # Optional rules by the address players type in their server list, for example [premium.example.com].
+  # premium-only-domains: only premium accounts can join through it (always verified by Mojang)
+  # offline-domains: everybody joins as an offline player through it
+  premium-only-domains: []
+  offline-domains: []
 
   # Only used when names.offline-prefix is disabled:
   # may an offline player use a name that belongs to a premium account that never joined?
@@ -83,24 +97,58 @@ bedrock:
 
 # ─────────────────────────────── Offline players ───────────────────────────────
 cracked:
-  # Rejoining from the same address within this time logs in without a password (0 = never).
-  # Never used for shared addresses (LAN, playit.gg, a Geyser on the same machine...).
-  session-minutes: 30
+  # Joining again from the same address within this many minutes after a login needs no password.
+  # 0 = always ask (safest). Some internet providers give one address to many homes: with a session,
+  # a stranger who has your address by chance could join with your name during that time.
+  # Never used for shared addresses (LAN, playit.gg, a Geyser on the same machine...), and account
+  # changes (email, Discord, two-factor) ask for the password first.
+  session-minutes: 0
   # Require the exact capitalisation of the registered name
   strict-name-case: false
 
 login:
+  # Players with Minecraft 1.21.6 or newer log in and register in a window BEFORE they enter the world.
+  # Older clients (and servers that cannot show the window) use the chat commands as before.
+  window: true
   timeout-seconds: 90
   max-attempts: 5
   lockout-after-kicks: 3
   lockout-minutes: 10
   reminder-seconds: 10
+  # Show "last login: <date> from <address>" after a password login
+  last-login-notice: true
+  # Other commands that players may use before logging in, without the slash, e.g. [rules, help]
+  allowed-commands: []
+
+# ─────────────────────────────── Two-factor login ───────────────────────────────
+# Players protect their account with /2fa: an authenticator app (Google Authenticator, Authy...),
+# a button in a Discord message (needs a linked Discord account), or a code by email.
+# Everybody gets 8 one-time recovery codes. Admins can remove it with /veylock 2fa <name> off.
+# Players with the permission veylock.2fa.required must turn it on before they can play (good for staff).
+two-factor:
+  enabled: true
+  # The name shown in the authenticator app
+  issuer: "Minecraft Server"
+  # The same address is not asked again within this time (0 = ask on every login).
+  # Never used for shared addresses.
+  trust-minutes: 720
+  # Also ask premium and Bedrock players who turned it on
+  ask-premium-and-bedrock: true
 
 register:
   confirm-password: true
   min-password-length: 6
-  max-password-length: 64
-  # 0 = unlimited (never applied to shared addresses)
+  max-password-length: 64   # 72 at most
+  # Password rules for new passwords
+  require-letter: false
+  require-digit: false
+  require-uppercase: false
+  require-symbol: false
+  # Refuse passwords known from public data leaks (haveibeenpwned.com). Only the first 5 characters
+  # of the password's SHA-1 hash are sent, never the password. If the service is down, nothing is refused.
+  check-leaked-passwords: false
+  # Accounts that one address may register (0 = unlimited). Not used for local addresses (LAN, tunnels
+  # on this machine). Use a higher number or 0 when many of your players share one public address.
   max-accounts-per-ip: 3
   blocked-passwords:
     - "123456"
@@ -129,6 +177,7 @@ names:
   # so with "+" offline names can be up to 15 characters.
   # Keep it different from Floodgate's username-prefix (Floodgate uses "." by default).
   # Existing offline accounts are moved under the prefix on their next login (UUID and data kept).
+  # LuckPerms accepts these names automatically (Veylock tells it that they are valid).
   offline-prefix:
     enabled: true
     prefix: "+"
@@ -153,6 +202,12 @@ email:
   server-name: "our Minecraft server"
   code-minutes: 10
   max-accounts-per-email: 3
+  # Only these mail domains can be linked, e.g. [gmail.com, outlook.com] (empty = all)
+  allowed-domains: []
+  # These can never be linked
+  blocked-domains: []
+  # Tell password players without a linked email about /email add after they log in
+  remind-to-link: true
 
 # ─────────────────────────────── Discord linking ───────────────────────────────
 discord:
@@ -187,26 +242,61 @@ security:
 proxy:
   # Auth (limbo) server(s) for players that are not logged in yet, e.g. ["auth"].
   # Empty = players wait frozen on the normal server (Veylock must be installed on every backend).
+  # Players who can use the login window never need one: they log in before they reach any server.
   auth-servers: []
-  # Where players go after logging in (empty = Velocity's normal "try" order)
+  # Where players go after logging in on an auth server: one name or a list, e.g. [lobby1, lobby2]
+  # (empty = Velocity's normal "try" order)
   after-login-server: ""
+  # With a list: first = the first one that is online | least-players = the one with the fewest players
+  after-login-choice: first
+  # Send players back to the server they played on last time
+  return-to-last-server: false
   block-server-switch-before-login: true
   # A not-logged-in player sent to a backend without Veylock is kicked (misconfiguration guard)
   backend-check-seconds: 6
 
-# ─────────────────────────────── Paper behind Velocity ───────────────────────────────
+# ─────────────────────────────── Server behind Velocity ───────────────────────────────
 backend:
   # Copy the content of the proxy file plugins/veylock/proxy-secret.txt here
   proxy-secret: ""
   state-timeout-seconds: 15
 
-# ─────────────────────────────── Login screen (Paper) ───────────────────────────────
+# ─────────────────────────────── Waiting for login in the world ───────────────────────────────
+# Used for players who cannot see the login window
 lock:
   blindness: true
   title: true
   bossbar: true
+  actionbar: false
+  # Short sounds for a right or wrong password
+  sounds: true
+  # Players wait at the world spawn, so nobody who types your name can see where your base is.
+  # After logging in they are back at their own place.
+  hide-location: true
+  # Another waiting place: "world, x, y, z" or "world, x, y, z, yaw, pitch" (empty = world spawn)
+  location: ""
+  # The join message appears after the login, not before
+  delay-join-message: true
   hide-from-others: false
   protect-from-damage: true
+
+# ─────────────────────────────── After logging in ───────────────────────────────
+# One action per line. <player> is the player's name.
+#   "console: <command>"   run by the console
+#   "player: <command>"    run by the player
+#   "message: <text>"      sent to the player (MiniMessage colors)
+actions:
+  login: []
+  register: []
+
+# ─────────────────────────────── Links in the pause menu (Minecraft 1.21+) ───────────────────────────────
+# Shown under "Server Links" when a player presses ESC. Special names with their own translation:
+# website, community, support, forums, news, announcements, status, feedback, bug-report, guidelines.
+# Example:
+#   links:
+#     website: "https://example.com"
+#     Discord: "https://discord.gg/example"
+links: {}
 
 # ─────────────────────────────── Command aliases ───────────────────────────────
 commands:

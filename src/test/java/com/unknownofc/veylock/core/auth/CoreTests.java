@@ -29,7 +29,6 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.function.Supplier;
 import java.util.logging.Logger;
 
 public class CoreTests {
@@ -384,7 +383,7 @@ public class CoreTests {
         InetAddress ip = InetAddress.getByName("203.0.113.7");
         InetAddress ip2 = InetAddress.getByName("198.51.100.9");
         InetAddress lan = InetAddress.getByName("192.168.1.20");
-        AuthService auth = service(dir, "security:\n  bcrypt-cost: 8\nregister:\n  max-accounts-per-ip: 10\n");
+        AuthService auth = service(dir, "security:\n  bcrypt-cost: 8\nregister:\n  max-accounts-per-ip: 10\ncracked:\n  session-minutes: 30\n");
         AuthService.OnlineState NONE = AuthService.OnlineState.NONE;
 
         PreLoginDecision d = get(auth.decide("Ahmed_1", null, ip, NONE));

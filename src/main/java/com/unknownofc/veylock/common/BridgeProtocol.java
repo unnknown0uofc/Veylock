@@ -23,7 +23,7 @@ public final class BridgeProtocol {
     private static final byte TYPE_REQUEST = 2;
     private static final long MAX_SKEW_MS = 120_000;
 
-    public record State(UUID uuid, boolean authenticated, AccountType type, LoginMethod method, String name) {
+    public record State(UUID uuid, boolean authenticated, AccountType type, LoginMethod method, String name, boolean fresh, String stage) {
     }
 
     private final Hmac hmac;
@@ -48,6 +48,8 @@ public final class BridgeProtocol {
             out.writeByte(s.type == null ? -1 : s.type.ordinal());
             out.writeByte(s.method == null ? -1 : s.method.ordinal());
             out.writeUTF(s.name == null ? "" : s.name);
+            out.writeBoolean(s.fresh);
+            out.writeUTF(s.stage == null ? "login" : s.stage);
             out.flush();
             byte[] body = bos.toByteArray();
             byte[] sig = hmac.sign(body, 0, body.length);
@@ -80,7 +82,9 @@ public final class BridgeProtocol {
             String name = in.readUTF();
             AccountType type = t >= 0 && t < AccountType.values().length ? AccountType.values()[t] : null;
             LoginMethod method = m >= 0 && m < LoginMethod.values().length ? LoginMethod.values()[m] : null;
-            return new State(uuid, auth, type, method, name);
+            boolean fresh = in.available() > 0 && in.readBoolean();
+            String stage = in.available() > 0 ? in.readUTF() : "login";
+            return new State(uuid, auth, type, method, name, fresh, stage);
         } catch (IOException e) {
             return null;
         }

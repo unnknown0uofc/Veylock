@@ -25,4 +25,19 @@ public interface PlatformAdapter {
     boolean allowed(UUID player, String permission);
 
     void notifyAdmins(String miniMessage);
+
+    default boolean granted(UUID player, String permission) {
+        return false;
+    }
+
+    default void run(UUID player, Runnable task) {
+        task.run();
+    }
+
+    default Windows.View view(AuthSession session) {
+        return null;
+    }
+
+    default void sound(UUID player, boolean good) {
+    }
 }

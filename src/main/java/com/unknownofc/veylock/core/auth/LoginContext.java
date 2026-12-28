@@ -29,6 +29,10 @@ public final class LoginContext {
         return AuthService.attemptKey(nameLower, ip);
     }
 
+    public boolean canRejoinOffline() {
+        return attempt != null;
+    }
+
     public List<String> notices() {
         return notices;
     }

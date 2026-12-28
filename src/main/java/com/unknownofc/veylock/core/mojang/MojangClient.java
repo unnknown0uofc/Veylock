@@ -2,29 +2,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.unknownofc.veylock.core.mojang;
 
+import com.unknownofc.veylock.core.net.Web;
 import com.unknownofc.veylock.core.util.ExpiringMap;
 import com.unknownofc.veylock.core.util.Json;
 import com.unknownofc.veylock.core.util.UuidUtil;
 
-import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executor;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.function.Supplier;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.logging.Logger;
 
 public final class MojangClient {
@@ -190,21 +186,10 @@ public final class MojangClient {
     }
 
     private static Transport httpTransport(Executor executor) {
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(4))
-                .executor(executor)
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .build();
-        return (url, body) -> {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(6))
-                    .header("User-Agent", "Veylock/1.0 (+Minecraft auth plugin)")
-                    .header("Accept", "application/json")
-                    .GET().build();
-            return client.sendAsync(req, HttpResponse.BodyHandlers.ofString()).thenApply(res -> {
-                if (res.body() != null && res.body().length() < 65536) body.append(res.body());
-                return new int[]{res.statusCode()};
-            });
-        };
+        Web web = new Web(4, executor);
+        return (url, body) -> web.send("GET", url, 6, null, "User-Agent", "Veylock (+https://unknownofc.com/)", "Accept", "application/json").thenApply(r -> {
+            if (r.body().length() < 65536) body.append(r.body());
+            return new int[]{r.status()};
+        });
     }
 }

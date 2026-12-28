@@ -12,8 +12,8 @@ import java.util.UUID;
 public record ProfileResolution(boolean denied, String denyKey, Object[] denyArgs,
                                 UUID uuid, String name, AuthState state, Long accountId,
                                 AccountType type, LoginMethod method, boolean bedrock,
-                                List<String> notices) {
-    static ProfileResolution deny(String key, Object... args) {
-        return new ProfileResolution(true, key, args, null, null, null, null, null, null, false, List.of());
+                                List<String> notices, boolean secondFactor) {
+    public static ProfileResolution deny(String key, Object... args) {
+        return new ProfileResolution(true, key, args, null, null, null, null, null, null, false, List.of(), false);
     }
 }

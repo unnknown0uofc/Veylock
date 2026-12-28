@@ -10,6 +10,8 @@ import com.unknownofc.veylock.core.VeylockCore;
 import com.unknownofc.veylock.core.auth.AuthResult;
 import com.unknownofc.veylock.core.auth.AuthService;
 import com.unknownofc.veylock.core.auth.AuthSession;
+import com.unknownofc.veylock.core.auth.LoginContext;
+import com.unknownofc.veylock.core.auth.TwoFactorService;
 import com.unknownofc.veylock.core.config.Messages;
 import com.unknownofc.veylock.core.config.Settings;
 import com.unknownofc.veylock.core.crypto.PasswordHasher;
@@ -35,10 +37,12 @@ public final class AuthRuntime implements VeylockApi {
     public static final String NOTIFY_PERMISSION = "veylock.notify";
     public static final String AUTHOR = "unknown";
     public static final String WEBSITE = "https://unknownofc.com/";
-    public static final List<String> ADMIN_SUBCOMMANDS = List.of("info", "lookup", "stats", "setpassword", "unregister", "forcelogin",
-            "setpremium", "setcracked", "rename", "release", "unlock", "email", "discord", "import", "reload");
+    public static final List<String> ADMIN_SUBCOMMANDS = List.of("info", "lookup", "stats", "register", "setpassword", "unregister", "forcelogin",
+            "setpremium", "setcracked", "rename", "release", "unlock", "alts", "2fa", "email", "discord", "import", "reload");
     public static final List<String> PLAYER_COMMANDS = List.of("login", "register", "changepassword", "logout", "unregister",
-            "premium", "cracked", "email", "discord");
+            "premium", "cracked", "email", "discord", "2fa", "account");
+    public static final String REQUIRE_2FA_PERMISSION = "veylock.2fa.required";
+    private static final String UPDATE_PAGE = com.unknownofc.veylock.core.net.UpdateChecker.PAGE;
 
     public static String adminPermission(String sub) {
         return ADMIN_PERMISSION + "." + sub;
@@ -62,6 +66,7 @@ public final class AuthRuntime implements VeylockApi {
     private final VeylockCore core;
     private final PlatformAdapter adapter;
     private final ClassLoader classLoader;
+    private final Windows windows = new Windows(this);
 
     public AuthRuntime(VeylockCore core, PlatformAdapter adapter, ClassLoader classLoader) {
         this.core = core;
@@ -74,12 +79,23 @@ public final class AuthRuntime implements VeylockApi {
                 if (s != null) adapter.send(player, msg(s, "discord-linked", "discord", discordName));
             });
         }
+        if (core.twoFactor() != null) {
+            core.twoFactor().listener((session, result) -> {
+                var finisher = session.finisher();
+                if (finisher != null) finisher.accept(result);
+                else apply(session, result);
+            });
+        }
+    }
+
+    public Windows windows() {
+        return windows;
     }
 
     public void notifyAdmins(String key, Object... args) {
         Settings s = settings();
         boolean on = switch (key) {
-            case "notify-lockout" -> s.notifyLockouts;
+            case "notify-lockout", "notify-2fa-denied", "notify-2fa-recovery" -> s.notifyLockouts;
             case "notify-lookalike" -> s.notifyLookalikes;
             case "notify-name-moved", "notify-name-released", "notify-premium-merged" -> s.notifyNameChanges;
             case "notify-register" -> s.notifyRegistrations;
@@ -112,6 +128,18 @@ public final class AuthRuntime implements VeylockApi {
         return core.messages().format(lang(s), key, withPlayer(args, s.name));
     }
 
+    public String plain(AuthSession s, String key, Object... args) {
+        return core.messages().plain(lang(s), key, withPlayer(args, s.name));
+    }
+
+    private Object[] noticeArgs(AuthSession s) {
+        return new Object[]{"offline", auth().offlineName(auth().baseName(s.name))};
+    }
+
+    public String notice(AuthSession s, String key) {
+        return plain(s, key, noticeArgs(s));
+    }
+
     public String msgDefault(String key, Object... args) {
         return core.messages().format(core.messages().defaultLanguage(), key, args);
     }
@@ -128,42 +156,140 @@ public final class AuthRuntime implements VeylockApi {
         return out;
     }
 
+    public String rejoinHint(LoginContext login) {
+        Settings st = settings();
+        if (!st.offlinePrefixEnabled && !st.allowCrackedOnPremiumNames || !login.canRejoinOffline()) return null;
+        return msgDefault("kick-rejoin-offline", "player", login.typedName, "offline", auth().offlineName(login.typedName), "seconds", st.secondAttemptSeconds);
+    }
+
     public String promptKey(AuthSession s) {
-        if (s.state() == AuthState.NEED_LOGIN) return "login-prompt";
-        return settings().confirmPassword ? "register-prompt" : "register-prompt-single";
+        return switch (s.state()) {
+            case NEED_LOGIN -> "login-prompt";
+            case NEED_SECOND_FACTOR -> "2fa-prompt-app";
+            case NEED_SECOND_FACTOR_SETUP -> "2fa-required";
+            default -> settings().confirmPassword ? "register-prompt" : "register-prompt-single";
+        };
+    }
+
+    public String prompt(AuthSession s) {
+        AuthResult p = s.prompt();
+        if (s.state() == AuthState.NEED_SECOND_FACTOR && p != null) return msg(s, p.key(), p.args());
+        return msg(s, promptKey(s));
+    }
+
+    public String visualKey(AuthSession s) {
+        if (s == null) return "register";
+        return switch (s.state()) {
+            case NEED_LOGIN -> "login";
+            case NEED_SECOND_FACTOR -> "2fa";
+            case NEED_SECOND_FACTOR_SETUP -> "2fa-setup";
+            default -> "register";
+        };
     }
 
     public void joined(AuthSession s) {
         if (s.isAuthenticated()) {
             LoginMethod m = s.method();
-            if (m == LoginMethod.PREMIUM_AUTO) adapter.send(s.uuid, msg(s, "welcome-premium"));
+            AuthResult outcome = s.outcome();
+            if (outcome != null) adapter.send(s.uuid, msg(s, outcome.key(), outcome.args()));
+            else if (m == LoginMethod.PREMIUM_AUTO) adapter.send(s.uuid, msg(s, "welcome-premium"));
             else if (m == LoginMethod.BEDROCK_AUTO) adapter.send(s.uuid, msg(s, "welcome-bedrock"));
             else if (m == LoginMethod.SESSION) adapter.send(s.uuid, msg(s, "welcome-session"));
+            if (!requireSetup(s)) welcome(s);
         } else {
             s.lastReminder = System.currentTimeMillis();
-            adapter.send(s.uuid, msg(s, promptKey(s)));
             adapter.onLocked(s);
+            if (s.state() == AuthState.NEED_SECOND_FACTOR) secondStep(s);
+            else adapter.send(s.uuid, prompt(s));
         }
-        for (String notice : s.notices()) adapter.send(s.uuid, msg(s, notice, "offline", auth().offlineName(auth().baseName(s.name))));
+        if (!s.noticesShown()) for (String notice : s.notices()) adapter.send(s.uuid, msg(s, notice, noticeArgs(s)));
+    }
+
+    public boolean needsSecondFactorSetup(AuthSession s) {
+        if (!settings().twoFactorEnabled || s.secondFactor() || s.accountId() == null || s.method() == LoginMethod.ADMIN_FORCE) return false;
+        if (!core.twoFactor().askedFor(s.type()) || !adapter.granted(s.uuid, REQUIRE_2FA_PERMISSION)) return false;
+        return s.requireSecondFactorSetup();
+    }
+
+    private boolean requireSetup(AuthSession s) {
+        if (!needsSecondFactorSetup(s)) return false;
+        s.lastReminder = System.currentTimeMillis();
+        adapter.onLocked(s);
+        Windows.View view = settings().loginWindow ? adapter.view(s) : null;
+        if (view != null) windows.open(s, view);
+        else adapter.send(s.uuid, prompt(s));
+        return true;
+    }
+
+    private void secondStep(AuthSession s) {
+        if (!s.startSecondFactor()) {
+            adapter.send(s.uuid, prompt(s));
+            return;
+        }
+        ask(s);
+    }
+
+    private void ask(AuthSession s) {
+        core.twoFactor().begin(s).whenComplete((r, err) -> {
+            if (err != null || r == null) {
+                adapter.send(s.uuid, msg(s, "error-storage"));
+                return;
+            }
+            if (r.action() == AuthResult.Action.STEP) s.prompt(r);
+            if (r.action() == AuthResult.Action.AUTHENTICATED || r.action() == AuthResult.Action.KICK) apply(s, r);
+            else adapter.send(s.uuid, msg(s, r.key(), r.args()));
+        });
+    }
+
+    private void welcome(AuthSession s) {
+        Settings st = settings();
+        boolean typed = s.method() == LoginMethod.PASSWORD || s.method() == LoginMethod.EMAIL_RECOVERY;
+        if (typed && st.lastLoginNotice && s.previousLoginAt() > 0) {
+            adapter.send(s.uuid, msg(s, "last-login", "date", DATE.format(Instant.ofEpochMilli(s.previousLoginAt())),
+                    "ip", s.previousIp() == null ? "-" : s.previousIp()));
+        }
+        if (s.method() == LoginMethod.PASSWORD && st.emailReminder && core.email().enabled() && s.type() == AccountType.CRACKED) {
+            auth().findAccount("#" + s.accountId()).thenAccept(a -> {
+                if (a != null && a.email == null) adapter.send(s.uuid, msg(s, "email-reminder"));
+            });
+        }
+        String newer = core.updates() == null ? null : core.updates().newer();
+        if (newer != null && st.updateCheck && adapter.granted(s.uuid, NOTIFY_PERMISSION)) {
+            adapter.send(s.uuid, msg(s, "admin-update", "version", newer, "link", UPDATE_PAGE));
+        }
+    }
+
+    private void checkUpdates(long now) {
+        if (!settings().updateCheck || core.updates() == null) return;
+        CompletableFuture<String> f = core.updates().tick(now);
+        if (f != null) f.thenAccept(v -> {
+            if (v == null) return;
+            core.log().info("Version " + v + " is available (you use " + VeylockCore.VERSION + "): " + UPDATE_PAGE);
+            adapter.notifyAdmins(msgDefault("admin-update", "version", v, "link", UPDATE_PAGE));
+        });
     }
 
     public void tick() {
         core.tick();
         Settings st = settings();
         long now = System.currentTimeMillis();
+        checkUpdates(now);
         for (AuthSession s : new ArrayList<>(auth().sessions())) {
             if (!adapter.isOnline(s.uuid)) {
                 if (now - s.joinedAt > 60_000) auth().closeSession(s);
                 continue;
             }
             if (s.isAuthenticated()) continue;
+            var finisher = s.finisher();
             if (s.secondsLeft(st.loginTimeoutSeconds) <= 0) {
-                adapter.kick(s.uuid, msg(s, "kick-timeout"));
+                if (finisher != null) finisher.accept(AuthResult.kick("kick-timeout"));
+                else adapter.kick(s.uuid, msg(s, "kick-timeout"));
                 continue;
             }
-            if (now - s.lastReminder >= st.reminderSeconds * 1000L) {
+            if (finisher != null) continue;
+            if (now - Math.max(s.lastReminder, s.joinedAt) >= st.reminderSeconds * 1000L) {
                 s.lastReminder = now;
-                adapter.send(s.uuid, msg(s, promptKey(s)));
+                adapter.send(s.uuid, prompt(s));
             }
         }
     }
@@ -189,6 +315,16 @@ public final class AuthRuntime implements VeylockApi {
                 f = discordCommand(s, args);
                 if (f == null) return;
                 break;
+            case "2fa":
+                f = twoFactorCommand(s, args);
+                if (f == null) return;
+                break;
+            case "account": {
+                Windows.View view = s.isAuthenticated() ? adapter.view(s) : null;
+                if (view != null) windows.menu(s, view, null);
+                else adapter.send(player, msg(s, s.isAuthenticated() ? "account-commands" : "not-logged-in"));
+                return;
+            }
             case "login":
                 if (args.length < 1) {
                     adapter.send(player, msg(s, "usage-login"));
@@ -278,6 +414,59 @@ public final class AuthRuntime implements VeylockApi {
         return null;
     }
 
+    private CompletableFuture<AuthResult> twoFactorCommand(AuthSession s, String[] args) {
+        var tf = core.twoFactor();
+        String sub = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
+        String second = args.length > 1 ? args[1] : null;
+        if (!settings().twoFactorEnabled) return CompletableFuture.completedFuture(AuthResult.fail("2fa-disabled"));
+        if (s.state() == AuthState.NEED_SECOND_FACTOR) {
+            if (sub.isEmpty()) adapter.send(s.uuid, prompt(s));
+            else if (sub.equals("resend") || sub.equals("discord") || sub.equals("email")) ask(s);
+            else return tf.verify(s, String.join("", args));
+            return null;
+        }
+        if (s.state() == AuthState.NEED_SECOND_FACTOR_SETUP) {
+            if (sub.equals("confirm")) return tf.confirmApp(s, second);
+            if (sub.matches("[0-9]{6}")) return tf.confirmApp(s, sub);
+            return tf.setupApp(s);
+        }
+        if (!s.isAuthenticated()) return CompletableFuture.completedFuture(AuthResult.fail("not-logged-in"));
+        TwoFactorService.Method method = second == null ? null : TwoFactorService.Method.parse(second);
+        switch (sub) {
+            case "setup", "app", "on" -> {
+                return tf.setupApp(s);
+            }
+            case "confirm" -> {
+                return tf.confirmApp(s, second);
+            }
+            case "discord" -> {
+                return tf.enableDiscord(s, second);
+            }
+            case "email" -> {
+                return tf.enableEmail(s, second);
+            }
+            case "off", "disable", "remove" -> {
+                if (method != null && args.length > 2) return tf.disable(s, method, args[2]);
+                if (method == null && second != null) return tf.disable(s, null, second);
+            }
+            case "codes" -> {
+                if (second != null) return tf.newRecoveryCodes(s, second);
+            }
+            case "", "status" -> {
+                Windows.View view = sub.isEmpty() ? adapter.view(s) : null;
+                if (view != null) windows.click(s, "twofactor", java.util.Map.of(), view);
+                else tf.status(s).whenComplete((st, err) -> adapter.send(s.uuid, err != null ? msg(s, "error-storage")
+                        : msg(s, st.enabled().isEmpty() ? "2fa-status-off" : "2fa-status-on", "methods",
+                        st.enabled().toString().toLowerCase(Locale.ROOT).replaceAll("[\\[\\]]", ""), "codes", st.recoveryCodes())));
+                return null;
+            }
+            default -> {
+            }
+        }
+        adapter.send(s.uuid, msg(s, "2fa-usage"));
+        return null;
+    }
+
     private CompletableFuture<AuthResult> discordCommand(AuthSession s, String[] args) {
         var links = core.discordLinks();
         if (links == null) return CompletableFuture.completedFuture(AuthResult.fail("discord-disabled"));
@@ -297,11 +486,22 @@ public final class AuthRuntime implements VeylockApi {
         String m = msg(s, res.key(), res.args());
         switch (res.action()) {
             case KICK -> adapter.kick(s.uuid, m);
-            case AUTHENTICATED -> {
+            case AUTHENTICATED -> adapter.run(s.uuid, () -> {
                 adapter.send(s.uuid, m);
+                adapter.sound(s.uuid, true);
+                if (requireSetup(s)) return;
                 adapter.onAuthenticated(s);
+                welcome(s);
+            });
+            case STEP -> {
+                s.lastReminder = System.currentTimeMillis();
+                adapter.onLocked(s);
+                secondStep(s);
             }
-            default -> adapter.send(s.uuid, m);
+            default -> {
+                adapter.send(s.uuid, m);
+                if (!s.isAuthenticated()) adapter.sound(s.uuid, res.success());
+            }
         }
     }
 
@@ -357,12 +557,21 @@ public final class AuthRuntime implements VeylockApi {
                                 "lastlogin", a.lastLoginAt > 0 ? DATE.format(Instant.ofEpochMilli(a.lastLoginAt)) : "-",
                                 "lastip", a.lastIp == null ? "-" : a.lastIp,
                                 "email", a.email == null ? "-" : a.email,
-                                "discord", a.discordId == null ? "-" : a.discordId));
+                                "discord", a.discordId == null ? "-" : a.discordId,
+                                "twofactor", core.twoFactor().describe(a)));
                     });
+                }
+                case "register" -> {
+                    if (need(sender, args, 3, "/veylock register [name] [password]")) return;
+                    auth().adminRegister(args[1], args[2]).thenAccept(r -> sender.send(msg(sender, r.key(), r.args())));
                 }
                 case "setpassword" -> {
                     if (need(sender, args, 3, "/veylock setpassword [name] [password]")) return;
-                    withAccount(sender, args[1], a -> auth().adminSetPassword(a, args[2]).thenAccept(r -> sender.send(msg(sender, r.key(), r.args()))));
+                    withAccount(sender, args[1], a -> auth().adminSetPassword(a, args[2]).thenAccept(r -> {
+                        AuthSession s = auth().session(a.serverUuid);
+                        if (r.success() && s != null && s.isAuthenticated()) kickIfOnline(a.serverUuid);
+                        sender.send(msg(sender, r.key(), r.args()));
+                    }));
                 }
                 case "unregister" -> {
                     if (need(sender, args, 2, "/veylock unregister [name]")) return;
@@ -377,8 +586,9 @@ public final class AuthRuntime implements VeylockApi {
                     if (s == null) {
                         sender.send(msg(sender, "admin-player-offline", "name", args[1]));
                     } else if (auth().forceLogin(s)) {
-                        adapter.send(s.uuid, msg(s, "login-success"));
-                        adapter.onAuthenticated(s);
+                        var finisher = s.finisher();
+                        if (finisher != null) finisher.accept(AuthResult.authenticated("login-success"));
+                        else apply(s, AuthResult.authenticated("login-success"));
                         sender.send(msg(sender, "admin-forcelogin", "name", s.name));
                     } else {
                         sender.send(msg(sender, "admin-forcelogin-failed", "name", s.name));
@@ -417,6 +627,38 @@ public final class AuthRuntime implements VeylockApi {
                     withAccount(sender, args[1], a -> {
                         auth().adminUnlock(a);
                         sender.send(msg(sender, "admin-unlocked", "name", a.name));
+                    });
+                }
+                case "alts" -> {
+                    if (need(sender, args, 2, "/veylock alts [name|address]")) return;
+                    auth().alts(args[1]).whenComplete((list, err) -> {
+                        if (err != null) {
+                            sender.send(msg(sender, "error-storage"));
+                            return;
+                        }
+                        if (list == null || list.isEmpty()) {
+                            sender.send(msg(sender, list == null ? "admin-not-found" : "admin-alts-none", "name", args[1]));
+                            return;
+                        }
+                        sender.send(msg(sender, "admin-alts", "name", args[1], "count", list.size()));
+                        for (Account a : list) {
+                            sender.send(msg(sender, "admin-alts-line", "name", a.name, "type", a.type, "ip", a.lastIp == null ? "-" : a.lastIp,
+                                    "lastlogin", a.lastLoginAt > 0 ? DATE.format(Instant.ofEpochMilli(a.lastLoginAt)) : "-"));
+                        }
+                    });
+                }
+                case "2fa" -> {
+                    if (need(sender, args, 2, "/veylock 2fa [name] [off]")) return;
+                    withAccount(sender, args[1], a -> {
+                        if (args.length >= 3 && args[2].equalsIgnoreCase("off")) {
+                            core.twoFactor().adminReset(a).thenAccept(r -> {
+                                AuthSession s = auth().session(a.serverUuid);
+                                if (r.success() && s != null && s.state() == AuthState.NEED_SECOND_FACTOR) kickIfOnline(a.serverUuid);
+                                sender.send(msg(sender, r.key(), r.args()));
+                            });
+                        } else {
+                            sender.send(msg(sender, "admin-2fa-show", "name", a.name, "methods", core.twoFactor().describe(a)));
+                        }
                     });
                 }
                 case "email" -> {
@@ -475,13 +717,13 @@ public final class AuthRuntime implements VeylockApi {
 
     private void importCommand(Sender sender, String[] args) {
         if (args.length < 3) {
-            sender.send(msg(sender, "admin-usage", "usage", "/veylock import authme|fastlogin sqlite [file] | mysql host port db user password [table]"));
+            sender.send(msg(sender, "admin-usage", "usage", "/veylock import authme|fastlogin|nlogin sqlite [file] | mysql host port db user password [table]"));
             return;
         }
         String what = args[1].toLowerCase(Locale.ROOT);
         String kind = args[2].toLowerCase(Locale.ROOT);
-        if (!what.equals("authme") && !what.equals("fastlogin")) {
-            sender.send(msg(sender, "admin-usage", "usage", "/veylock import authme|fastlogin ..."));
+        if (!what.equals("authme") && !what.equals("fastlogin") && !what.equals("nlogin")) {
+            sender.send(msg(sender, "admin-usage", "usage", "/veylock import authme|fastlogin|nlogin ..."));
             return;
         }
         Importer.Source src;
@@ -490,9 +732,12 @@ public final class AuthRuntime implements VeylockApi {
             Path file;
             if (args.length >= 4) file = Path.of(args[3]);
             else {
-                List<Path> candidates = what.equals("authme")
-                        ? List.of(data.resolve("authme.db"), data.resolveSibling("AuthMe").resolve("authme.db"))
-                        : List.of(data.resolve("FastLogin.db"), data.resolveSibling("FastLogin").resolve("FastLogin.db"));
+                List<Path> candidates = switch (what) {
+                    case "authme" -> List.of(data.resolve("authme.db"), data.resolveSibling("AuthMe").resolve("authme.db"));
+                    case "nlogin" -> List.of(data.resolve("nlogin.db"), data.resolveSibling("nLogin").resolve("nlogin.db"),
+                            data.resolveSibling("nlogin").resolve("nlogin.db"));
+                    default -> List.of(data.resolve("FastLogin.db"), data.resolveSibling("FastLogin").resolve("FastLogin.db"));
+                };
                 file = candidates.stream().filter(java.nio.file.Files::exists).findFirst().orElse(candidates.get(0));
             }
             src = new Importer.Source(true, file, null, 0, null, null, null, null);
@@ -514,16 +759,18 @@ public final class AuthRuntime implements VeylockApi {
             return;
         }
         sender.send(msg(sender, "admin-import-started"));
-        CompletableFuture<Importer.Report> f = what.equals("authme")
-                ? Importer.importAuthMe(auth(), settings(), data, src, classLoader, core.log())
-                : Importer.importFastLogin(auth(), settings(), data, src, classLoader, core.log());
+        CompletableFuture<Importer.Report> f = switch (what) {
+            case "authme" -> Importer.importAuthMe(auth(), settings(), data, src, classLoader, core.log());
+            case "nlogin" -> Importer.importNLogin(auth(), settings(), data, src, classLoader, core.log());
+            default -> Importer.importFastLogin(auth(), settings(), data, src, classLoader, core.log());
+        };
         f.whenComplete((rep, err) -> {
             if (err != null) {
                 Throwable e = err.getCause() != null ? err.getCause() : err;
                 sender.send(msg(sender, "admin-import-failed", "error", String.valueOf(e.getMessage())));
                 core.log().log(Level.WARNING, "Import failed", e);
             } else {
-                core.log().info("[Veylock] " + what + " import: " + rep.summary());
+                core.log().info(what + " import: " + rep.summary());
                 sender.send(msg(sender, "admin-import-done", "summary", rep.summary()));
             }
         });

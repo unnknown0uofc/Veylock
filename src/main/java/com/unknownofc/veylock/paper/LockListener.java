@@ -3,6 +3,7 @@
 package com.unknownofc.veylock.paper;
 
 import io.papermc.paper.event.player.AsyncChatEvent;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.HumanEntity;
@@ -27,24 +28,45 @@ import org.bukkit.event.player.PlayerArmorStandManipulateEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+import org.bukkit.event.player.PlayerCommandSendEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
+import org.bukkit.event.player.PlayerEditBookEvent;
+import org.bukkit.event.player.PlayerInteractAtEntityEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerKickEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.player.PlayerPortalEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 final class LockListener implements Listener {
     private final VeylockPaper plugin;
     private final LockManager lock;
+    private final Set<UUID> waiting = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> hiddenCommands = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> present = ConcurrentHashMap.newKeySet();
 
     LockListener(VeylockPaper plugin, LockManager lock) {
         this.plugin = plugin;
         this.lock = lock;
+        for (Player p : Bukkit.getOnlinePlayers()) present.add(p.getUniqueId());
+    }
+
+    private boolean silent(Player p) {
+        return !present.contains(p.getUniqueId()) || locked(p.getUniqueId());
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onArrival(PlayerJoinEvent e) {
+        present.add(e.getPlayer().getUniqueId());
     }
 
     private boolean locked(Entity e) {
@@ -70,7 +92,58 @@ final class LockListener implements Listener {
         Location back = from.clone();
         back.setYaw(to.getYaw());
         back.setPitch(to.getPitch());
+        plugin.place().correcting(p.getUniqueId(), back);
         e.setTo(back);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onJoinMessage(PlayerJoinEvent e) {
+        if (!plugin.settings().lockDelayJoinMessage || !locked(e.getPlayer().getUniqueId())) return;
+        if (lock.holdJoinMessage(e.getPlayer(), e.joinMessage())) {
+            waiting.add(e.getPlayer().getUniqueId());
+            e.joinMessage(null);
+        }
+    }
+
+    void announced(UUID id) {
+        waiting.remove(id);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onCommandList(PlayerCommandSendEvent e) {
+        if (!plugin.hidesCommands(e.getPlayer().getUniqueId())) return;
+        e.getCommands().removeIf(c -> !plugin.allowedWhileLocked().contains(c));
+        hiddenCommands.add(e.getPlayer().getUniqueId());
+    }
+
+    void showCommands(Player p) {
+        if (hiddenCommands.remove(p.getUniqueId())) p.updateCommands();
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onQuit(PlayerQuitEvent e) {
+        hiddenCommands.remove(e.getPlayer().getUniqueId());
+        present.remove(e.getPlayer().getUniqueId());
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onInteractAt(PlayerInteractAtEntityEvent e) {
+        if (locked(e.getPlayer().getUniqueId())) e.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPortal(PlayerPortalEvent e) {
+        if (locked(e.getPlayer().getUniqueId())) e.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onBook(PlayerEditBookEvent e) {
+        if (locked(e.getPlayer().getUniqueId())) e.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onQuitMessage(PlayerQuitEvent e) {
+        if (waiting.remove(e.getPlayer().getUniqueId())) e.quitMessage(null);
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
@@ -80,7 +153,7 @@ final class LockListener implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onChat(AsyncChatEvent e) {
-        if (!locked(e.getPlayer().getUniqueId())) return;
+        if (!silent(e.getPlayer())) return;
         e.setCancelled(true);
         plugin.sendLockMessage(e.getPlayer(), "blocked-chat");
     }
@@ -88,12 +161,12 @@ final class LockListener implements Listener {
     @SuppressWarnings("deprecation")
     @EventHandler(priority = EventPriority.LOWEST)
     public void onLegacyChat(AsyncPlayerChatEvent e) {
-        if (locked(e.getPlayer().getUniqueId())) e.setCancelled(true);
+        if (silent(e.getPlayer())) e.setCancelled(true);
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onCommand(PlayerCommandPreprocessEvent e) {
-        if (!locked(e.getPlayer().getUniqueId())) return;
+        if (!silent(e.getPlayer())) return;
         String msg = e.getMessage();
         String root = msg.startsWith("/") ? msg.substring(1) : msg;
         int space = root.indexOf(' ');
@@ -102,7 +175,7 @@ final class LockListener implements Listener {
         if (root.startsWith("veylock:")) root = root.substring("veylock:".length());
         if (plugin.allowedWhileLocked().contains(root)) return;
         e.setCancelled(true);
-        plugin.sendLockMessage(e.getPlayer(), "blocked-command");
+        plugin.sendLockMessage(e.getPlayer(), plugin.blockedCommandKey(e.getPlayer()));
     }
 
     @EventHandler(priority = EventPriority.LOWEST)

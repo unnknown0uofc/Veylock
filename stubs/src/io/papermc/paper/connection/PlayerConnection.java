@@ -4,4 +4,6 @@ import java.net.SocketAddress;
 public interface PlayerConnection {
   SocketAddress getAddress();
   InetSocketAddress getClientAddress();
+  void disconnect(net.kyori.adventure.text.Component reason);
+  boolean isConnected();
 }

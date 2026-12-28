@@ -34,6 +34,8 @@ public interface AccountStore extends AutoCloseable {
 
     List<Account> findByDiscordId(String discordId) throws StorageException;
 
+    List<Account> findByAddress(String ip, int limit) throws StorageException;
+
     default List<Account> findByNames(Collection<String> nameLowers) throws StorageException {
         List<Account> out = new ArrayList<>();
         for (String n : nameLowers) {

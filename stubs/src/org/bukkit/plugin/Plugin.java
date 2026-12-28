@@ -1,2 +1,4 @@
 package org.bukkit.plugin;
-public interface Plugin { }
+public interface Plugin {
+  boolean isEnabled();
+}

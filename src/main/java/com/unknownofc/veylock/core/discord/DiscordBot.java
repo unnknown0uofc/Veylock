@@ -4,18 +4,10 @@ package com.unknownofc.veylock.core.discord;
 
 import com.unknownofc.veylock.core.util.Json;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.net.http.WebSocket;
-import java.nio.ByteBuffer;
-import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -29,6 +21,10 @@ public final class DiscordBot {
         CompletableFuture<String> link(String code, String userId, String userName);
 
         CompletableFuture<String> unlink(String userId, String userName);
+
+        default CompletableFuture<String> button(String token, String userId, boolean approve) {
+            return CompletableFuture.completedFuture("?");
+        }
     }
 
     public interface Socket {
@@ -61,6 +57,7 @@ public final class DiscordBot {
 
     public static final String GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json";
     public static final String API = "https://discord.com/api/v10";
+    static final String AGENT = "DiscordBot (https://unknownofc.com/, " + com.unknownofc.veylock.core.VeylockCore.VERSION + ")";
     static final int[] FATAL_CLOSE_CODES = {4004, 4010, 4011, 4012, 4013, 4014};
 
     private final String token;
@@ -232,7 +229,7 @@ public final class DiscordBot {
                 resumable = true;
                 failures = 0;
                 connected = true;
-                log.info("[Veylock] Discord bot connected" + (botName != null ? " as " + botName : ""));
+                log.info("Discord bot connected" + (botName != null ? " as " + botName : ""));
                 if (!commandsRegistered) registerCommands();
             }
             case "RESUMED" -> {
@@ -272,18 +269,75 @@ public final class DiscordBot {
         String path = guildId.isEmpty() ? "/applications/" + app + "/commands" : "/applications/" + app + "/guilds/" + guildId + "/commands";
         rest("PUT", path, body.toString(), true).whenComplete((r, err) -> {
             if (err != null || r.status() / 100 != 2) {
-                log.warning("[Veylock] Could not register the Discord slash commands (" + (err != null ? err.getMessage() : "HTTP " + r.status() + " " + abbreviate(r.body()))
+                log.warning("Could not register the Discord slash commands (" + (err != null ? err.getMessage() : "HTTP " + r.status() + " " + abbreviate(r.body()))
                         + "). Invite the bot with the 'applications.commands' scope" + (guildId.isEmpty() ? "." : " to the server " + guildId + "."));
             } else {
                 run(() -> commandsRegistered = true);
-                log.info("[Veylock] Discord commands /" + commands.get(0).name() + (commands.size() > 1 ? " and /" + commands.get(1).name() : "")
+                log.info("Discord commands /" + commands.get(0).name() + (commands.size() > 1 ? " and /" + commands.get(1).name() : "")
                         + " registered" + (guildId.isEmpty() ? " (global)" : " on server " + guildId));
             }
         });
     }
 
+    private static Map<String, Object> button(int style, String label, String id) {
+        Map<String, Object> b = new LinkedHashMap<>();
+        b.put("type", 2);
+        b.put("style", style);
+        b.put("label", label);
+        b.put("custom_id", id);
+        return b;
+    }
+
+    public CompletableFuture<Boolean> askApproval(String userId, String text, String token, String approve, String deny) {
+        if (!connected || !userId.matches("\\d{5,25}")) return CompletableFuture.completedFuture(false);
+        return rest("POST", "/users/@me/channels", "{\"recipient_id\":\"" + userId + "\"}", true).thenCompose(r -> {
+            String channel = r.status() / 100 == 2 ? Json.str(Json.parseObject(r.body()), "id") : null;
+            if (channel == null || !channel.matches("\\d{5,25}")) return CompletableFuture.completedFuture(false);
+            Map<String, Object> msg = new LinkedHashMap<>();
+            msg.put("content", text);
+            msg.put("allowed_mentions", Map.of("parse", List.of()));
+            msg.put("components", List.of(Map.of("type", 1, "components",
+                    List.of(button(3, approve, "veylock:a:" + token), button(4, deny, "veylock:d:" + token)))));
+            return rest("POST", "/channels/" + channel + "/messages", Json.write(msg), true).thenApply(m -> m.status() / 100 == 2);
+        });
+    }
+
+    private static Map<String, Object> userOf(Map<String, Object> d) {
+        if (d.get("member") instanceof Map<?, ?> member && member.get("user") instanceof Map<?, ?> u) return Json.object(u);
+        return d.get("user") instanceof Map<?, ?> u ? Json.object(u) : null;
+    }
+
+    private void pressed(Map<String, Object> d) {
+        String id = Json.str(d, "id");
+        String itoken = Json.str(d, "token");
+        String app = d.get("application_id") != null ? String.valueOf(d.get("application_id")) : applicationId;
+        Map<String, Object> user = userOf(d);
+        String custom = d.get("data") instanceof Map<?, ?> data ? String.valueOf(data.get("custom_id")) : "";
+        if (id == null || itoken == null || app == null || user == null || !custom.matches("veylock:[ad]:[0-9a-f]{32}")) return;
+        boolean approve = custom.charAt(8) == 'a';
+        rest("POST", "/interactions/" + id + "/" + itoken + "/callback", "{\"type\":6}", false)
+                .thenCompose(r -> {
+                    if (r.status() / 100 != 2) throw new IllegalStateException("HTTP " + r.status());
+                    return handler.button(custom.substring(10), String.valueOf(user.get("id")), approve);
+                })
+                .thenCompose(text -> {
+                    Map<String, Object> msg = new LinkedHashMap<>();
+                    msg.put("content", text);
+                    msg.put("components", List.of());
+                    msg.put("allowed_mentions", Map.of("parse", List.of()));
+                    return rest("PATCH", "/webhooks/" + app + "/" + itoken + "/messages/@original", Json.write(msg), false);
+                })
+                .whenComplete((r, err) -> {
+                    if (err != null) log.log(Level.FINE, "Discord button failed", err);
+                });
+    }
+
     @SuppressWarnings("unchecked")
     private void interaction(Map<String, Object> d) {
+        if (d.get("type") instanceof Number b && b.intValue() == 3) {
+            pressed(d);
+            return;
+        }
         if (!(d.get("type") instanceof Number t) || t.intValue() != 2) return;
         String id = Json.str(d, "id");
         String itoken = Json.str(d, "token");
@@ -291,9 +345,7 @@ public final class DiscordBot {
         if (id == null || itoken == null || app == null) return;
         Map<String, Object> data = d.get("data") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
         String name = Json.str(data, "name");
-        Map<String, Object> user = null;
-        if (d.get("member") instanceof Map<?, ?> member && member.get("user") instanceof Map<?, ?> u) user = (Map<String, Object>) u;
-        else if (d.get("user") instanceof Map<?, ?> u) user = (Map<String, Object>) u;
+        Map<String, Object> user = userOf(d);
         if (user == null) return;
         String userId = String.valueOf(user.get("id"));
         String userName = user.get("global_name") != null ? String.valueOf(user.get("global_name")) : String.valueOf(user.get("username"));
@@ -422,7 +474,7 @@ public final class DiscordBot {
         for (int fatal : FATAL_CLOSE_CODES) {
             if (fatal == code) {
                 running = false;
-                log.severe("[Veylock] Discord refused the bot (close code " + code + (code == 4004 ? ": the bot token is wrong" : "")
+                log.severe("Discord refused the bot (close code " + code + (code == 4004 ? ": the bot token is wrong" : "")
                         + "). Discord linking is off until the configuration is fixed and the server reloaded.");
                 return;
             }
@@ -435,7 +487,7 @@ public final class DiscordBot {
         failures++;
         long delay = Math.min(60_000L, 1000L << Math.min(6, failures - 1)) + ThreadLocalRandom.current().nextInt(1000);
         if (failures == 1 || failures % 10 == 0) {
-            log.warning("[Veylock] Discord connection lost (" + code + (reason == null || reason.isEmpty() ? "" : " " + abbreviate(reason))
+            log.warning("Discord connection lost (" + code + (reason == null || reason.isEmpty() ? "" : " " + abbreviate(reason))
                     + "), reconnecting in " + delay / 1000 + "s");
         }
         exec.schedule(() -> connect(resumable), delay, TimeUnit.MILLISECONDS);
@@ -444,81 +496,5 @@ public final class DiscordBot {
     private static String abbreviate(String s) {
         if (s == null) return "";
         return s.length() > 160 ? s.substring(0, 160) + "..." : s;
-    }
-
-    public static Transport jdkTransport() {
-        HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
-        return new Transport() {
-            @Override
-            public void connect(String url, SocketListener l) {
-                client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(15)).buildAsync(URI.create(url), new WebSocket.Listener() {
-                    private final StringBuilder buffer = new StringBuilder();
-
-                    @Override
-                    public void onOpen(WebSocket ws) {
-                        l.onOpen(new Socket() {
-                            private CompletableFuture<WebSocket> last = CompletableFuture.completedFuture(ws);
-
-                            @Override
-                            public synchronized void send(String text) {
-                                last = last.thenCompose(w -> w.sendText(text, true)).exceptionally(e -> ws);
-                            }
-
-                            @Override
-                            public synchronized void close(int code, String reason) {
-                                last = last.thenCompose(w -> w.sendClose(code, reason)).exceptionally(e -> {
-                                    ws.abort();
-                                    return ws;
-                                });
-                            }
-                        });
-                        ws.request(1);
-                    }
-
-                    @Override
-                    public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
-                        buffer.append(data);
-                        if (last) {
-                            String text = buffer.toString();
-                            buffer.setLength(0);
-                            l.onText(text);
-                        }
-                        ws.request(1);
-                        return null;
-                    }
-
-                    @Override
-                    public CompletionStage<?> onBinary(WebSocket ws, ByteBuffer data, boolean last) {
-                        ws.request(1);
-                        return null;
-                    }
-
-                    @Override
-                    public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
-                        l.onClosed(statusCode, reason);
-                        return null;
-                    }
-
-                    @Override
-                    public void onError(WebSocket ws, Throwable error) {
-                        l.onError(error);
-                    }
-                }).exceptionally(e -> {
-                    l.onError(e);
-                    return null;
-                });
-            }
-
-            @Override
-            public CompletableFuture<HttpReply> request(String method, String path, String jsonBody, String authorization) {
-                HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(API + path)).timeout(Duration.ofSeconds(15))
-                        .header("User-Agent", "DiscordBot (https://unknownofc.com/, 1.0.0)")
-                        .header("Content-Type", "application/json")
-                        .method(method, jsonBody == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(jsonBody));
-                if (authorization != null) b.header("Authorization", authorization);
-                return client.sendAsync(b.build(), HttpResponse.BodyHandlers.ofString())
-                        .thenApply(r -> new HttpReply(r.statusCode(), r.body()));
-            }
-        };
     }
 }

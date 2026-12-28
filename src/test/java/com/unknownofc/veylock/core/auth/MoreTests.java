@@ -107,11 +107,11 @@ public class MoreTests {
         BridgeProtocol backend = new BridgeProtocol(new Hmac("0123456789abcdef0123456789abcdef"));
         BridgeProtocol wrong = new BridgeProtocol(new Hmac("ffffffffffffffffffffffffffffffff"));
         UUID u = UUID.randomUUID();
-        byte[] msg = proxy.encodeState(new BridgeProtocol.State(u, true, AccountType.PREMIUM, LoginMethod.PREMIUM_AUTO, "Notch"));
+        byte[] msg = proxy.encodeState(new BridgeProtocol.State(u, true, AccountType.PREMIUM, LoginMethod.PREMIUM_AUTO, "Notch", true, "login"));
         BridgeProtocol.State s = backend.decodeState(msg);
         check(s != null && s.uuid().equals(u) && s.authenticated() && s.type() == AccountType.PREMIUM && s.name().equals("Notch"), "state roundtrip");
         check(backend.decodeState(msg) == null, "replayed message rejected");
-        byte[] msg2 = proxy.encodeState(new BridgeProtocol.State(u, false, null, null, "Notch"));
+        byte[] msg2 = proxy.encodeState(new BridgeProtocol.State(u, false, null, null, "Notch", false, "register"));
         check(wrong.decodeState(msg2) == null, "wrong secret rejected");
         byte[] tampered = msg2.clone();
         tampered[34] ^= 1;
@@ -122,11 +122,16 @@ public class MoreTests {
         check(BridgeProtocol.decodeRequest(msg) == null, "state is not a request");
 
         System.out.println("== console filter");
-        check(com.unknownofc.veylock.paper.LogFilterTestAccess.sensitive("Steve issued server command: /login secret"), "login hidden");
-        check(com.unknownofc.veylock.paper.LogFilterTestAccess.sensitive("Steve issued server command: /L secret"), "alias hidden (case)");
-        check(com.unknownofc.veylock.paper.LogFilterTestAccess.sensitive("Admin issued server command: /veylock setpassword Bob pw"), "admin setpassword hidden");
-        check(!com.unknownofc.veylock.paper.LogFilterTestAccess.sensitive("Steve issued server command: /spawn"), "normal command visible");
-        check(!com.unknownofc.veylock.paper.LogFilterTestAccess.sensitive("Steve joined the game"), "normal line visible");
+        check(com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("Steve issued server command: /login secret"), "login hidden");
+        check(com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("Steve issued server command: /L secret"), "alias hidden (case)");
+        check(com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("Admin issued server command: /veylock setpassword Bob pw"), "admin setpassword hidden");
+        check(!com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("Steve issued server command: /spawn"), "normal command visible");
+        check(!com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("Steve joined the game"), "normal line visible");
+        check(com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("Steve issued server command: /2fa off app Secret1"), "two-factor codes hidden");
+        check(com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("[connected player] +Steve (/1.2.3.4:5) -> executed command /veylock:login secret"), "Velocity: login hidden");
+        check(com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("Admin issued server command: /vlock import authme mysql host 3306 db user pw"), "database password hidden");
+        check(com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("+Waiting issued server command: /giris secret"), "waiting players: every command hidden (own aliases)");
+        check(!com.unknownofc.veylock.common.LogFilterTestAccess.sensitive("[connected player] +Steve (/1.2.3.4:5) -> executed command /server lobby"), "Velocity: normal command visible");
 
         System.out.println("\nRESULT: passed=" + CoreTests.passed + " failed=" + CoreTests.failed);
         System.exit(CoreTests.failed == 0 ? 0 : 1);

@@ -74,6 +74,10 @@ public final class Messages {
         return fill(template, Messages::escape, args);
     }
 
+    public String plain(String lang, String key, Object... args) {
+        return fill(raw(lang, key).replace("<prefix>", ""), Messages::escape, args);
+    }
+
     public static String fill(String template, UnaryOperator<String> transform, Object... args) {
         if (args.length < 2 || template.indexOf('<') < 0) return template;
         Map<String, String> values = new HashMap<>();

@@ -15,4 +15,5 @@ public class AsyncPlayerPreLoginEvent extends Event {
   public io.papermc.paper.connection.PlayerLoginConnection getConnection() { throw null; }
   public HandlerList getHandlers() { throw null; }
   public enum Result { ALLOWED, KICK_FULL, KICK_BANNED, KICK_WHITELIST, KICK_OTHER }
+  public InetAddress getRawAddress() { throw null; }
 }

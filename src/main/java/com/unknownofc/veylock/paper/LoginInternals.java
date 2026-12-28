@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.unknownofc.veylock.paper;
 
+import com.unknownofc.veylock.bukkit.LoginAccess;
 import io.netty.channel.Channel;
 
 import java.lang.reflect.Field;
@@ -12,19 +13,32 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
-final class LoginInternals {
-    static final String HELLO = "net.minecraft.network.protocol.login.ServerboundHelloPacket";
-    static final String CONNECTION = "net.minecraft.network.Connection";
-    static final String LOGIN_LISTENER = "net.minecraft.server.network.ServerLoginPacketListenerImpl";
+final class LoginInternals implements LoginAccess {
+    record Names(String hello, String helloName, String helloProfileId, String connection, String packetListener, String remoteAddress,
+                 String loginListener, String loginState, String usesAuthentication, String setUsesAuthentication, List<String> keyRequests) {
+    }
 
-    static final String[] KEY_REQUESTS = {
-            "net.minecraft.network.protocol.login.ClientboundHelloPacket",
-            "net.minecraft.network.protocol.login.ClientboundKeyPacket"
-    };
+    static final Names MOJANG = new Names("net.minecraft.network.protocol.login.ServerboundHelloPacket", "name", "profileId",
+            "net.minecraft.network.Connection", "getPacketListener", "getRemoteAddress",
+            "net.minecraft.server.network.ServerLoginPacketListenerImpl", "state", "usesAuthentication", "setUsesAuthentication",
+            List.of("net.minecraft.network.protocol.login.ClientboundHelloPacket", "net.minecraft.network.protocol.login.ClientboundKeyPacket"));
+
+    static final Map<String, Names> SPIGOT = Map.of(
+            "1.19.2", spigot("b", "d", "T"),
+            "1.20.1", spigot("a", "c", "U"));
+
+    private static Names spigot(String helloName, String helloProfileId, String usesAuthentication) {
+        return new Names("net.minecraft.network.protocol.login.PacketLoginInStart", helloName, helloProfileId,
+                "net.minecraft.network.NetworkManager", "j", "c", "net.minecraft.server.network.LoginListener", "h", usesAuthentication, "d",
+                List.of("net.minecraft.network.protocol.login.PacketLoginOutEncryptionBegin"));
+    }
 
     @FunctionalInterface
     interface BooleanReader {
@@ -44,6 +58,7 @@ final class LoginInternals {
     private final Class<?> loginListenerClass;
     private final Field loginState;
     private final Map<Class<?>, BooleanReader> keyRequests;
+    private final Field virtualHost;
 
     private LoginInternals(Object server, Method usesAuthentication, Method setUsesAuthentication, Field onlineModeField, Class<?> helloClass,
                            Method helloName, Method helloProfileId, Class<?> connectionClass, Method getPacketListener,
@@ -62,15 +77,35 @@ final class LoginInternals {
         this.loginListenerClass = loginListenerClass;
         this.loginState = loginState;
         this.keyRequests = keyRequests;
+        Field host = null;
+        try {
+            host = connectionClass.getField("virtualHost");
+        } catch (NoSuchFieldException ignored) {
+        }
+        this.virtualHost = host;
     }
 
-    static LoginInternals resolve(Object server, ClassLoader loader) throws ReflectiveOperationException {
-        Method uses = server.getClass().getMethod("usesAuthentication");
-        if (uses.getReturnType() != boolean.class) throw new NoSuchMethodException("usesAuthentication() does not return boolean");
+    private static final Set<String> OLD_REQUESTS = Set.of("1.19.2", "1.20.1");
+
+    private static Names names(String version, ClassLoader loader) {
+        Names spigot = version == null ? null : SPIGOT.get(version);
+        if (spigot == null) return MOJANG;
+        try {
+            Class.forName(spigot.connection, false, loader);
+            return spigot;
+        } catch (ClassNotFoundException e) {
+            return MOJANG;
+        }
+    }
+
+    static LoginInternals resolve(Object server, ClassLoader loader, String version) throws ReflectiveOperationException {
+        Names n = names(version, loader);
+        Method uses = server.getClass().getMethod(n.usesAuthentication);
+        if (uses.getReturnType() != boolean.class) throw new NoSuchMethodException(n.usesAuthentication + "() does not return boolean");
         Method set = null;
         Field field = null;
         try {
-            set = server.getClass().getMethod("setUsesAuthentication", boolean.class);
+            set = server.getClass().getMethod(n.setUsesAuthentication, boolean.class);
         } catch (NoSuchMethodException e) {
             for (Class<?> c = server.getClass(); c != null && field == null; c = c.getSuperclass()) {
                 try {
@@ -83,40 +118,44 @@ final class LoginInternals {
             if (field == null) throw e;
         }
 
-        Class<?> hello = Class.forName(HELLO, false, loader);
-        Method name = hello.getMethod("name");
-        Method profileId = hello.getMethod("profileId");
-        if (name.getReturnType() != String.class) throw new NoSuchMethodException(HELLO + ".name() does not return String");
-        if (profileId.getReturnType() != UUID.class) throw new NoSuchMethodException(HELLO + ".profileId() does not return UUID");
+        Class<?> hello = Class.forName(n.hello, false, loader);
+        Method name = hello.getMethod(n.helloName);
+        Method profileId = hello.getMethod(n.helloProfileId);
+        if (name.getReturnType() != String.class) throw new NoSuchMethodException(n.hello + "." + n.helloName + "() does not return String");
+        if (profileId.getReturnType() != UUID.class && profileId.getReturnType() != Optional.class) {
+            throw new NoSuchMethodException(n.hello + "." + n.helloProfileId + "() does not return UUID");
+        }
 
-        Class<?> connection = Class.forName(CONNECTION, false, loader);
-        Method listener = connection.getMethod("getPacketListener");
-        Method remote = connection.getMethod("getRemoteAddress");
+        Class<?> connection = Class.forName(n.connection, false, loader);
+        Method listener = connection.getMethod(n.packetListener);
+        Method remote = connection.getMethod(n.remoteAddress);
+        if (!SocketAddress.class.isAssignableFrom(remote.getReturnType())) throw new NoSuchMethodException(n.connection + "." + n.remoteAddress);
 
-        Class<?> login = Class.forName(LOGIN_LISTENER, false, loader);
+        Class<?> login = Class.forName(n.loginListener, false, loader);
         Field state = null;
         for (Class<?> c = login; c != null && state == null; c = c.getSuperclass()) {
             try {
-                Field f = c.getDeclaredField("state");
+                Field f = c.getDeclaredField(n.loginState);
                 if (f.trySetAccessible()) state = f;
             } catch (NoSuchFieldException ignored) {
             }
         }
 
         Map<Class<?>, BooleanReader> keys = new LinkedHashMap<>();
-        for (String n : KEY_REQUESTS) {
+        for (String request : n.keyRequests) {
             Class<?> c;
             try {
-                c = Class.forName(n, false, loader);
+                c = Class.forName(request, false, loader);
             } catch (ClassNotFoundException e) {
                 continue;
             }
             BooleanReader r = authFlagReader(c);
+            if (r == null && OLD_REQUESTS.contains(String.valueOf(version))) r = o -> true;
             if (r != null) keys.put(c, r);
         }
         if (keys.isEmpty()) {
             throw new ClassNotFoundException("no encryption request packet with an 'authentication requested' flag (looked for "
-                    + String.join(", ", KEY_REQUESTS) + ")");
+                    + String.join(", ", n.keyRequests) + ")");
         }
         LoginInternals li = new LoginInternals(server, uses, set, field, hello, name, profileId, connection, listener, remote, login, state, keys);
 
@@ -162,28 +201,36 @@ final class LoginInternals {
         return null;
     }
 
-    boolean usesAuthentication() throws ReflectiveOperationException {
+    @Override
+    public boolean usesAuthentication() throws ReflectiveOperationException {
         return (boolean) usesAuthentication.invoke(server);
     }
 
-    void setUsesAuthentication(boolean value) throws ReflectiveOperationException {
+    @Override
+    public void setUsesAuthentication(boolean value) throws ReflectiveOperationException {
         if (setUsesAuthentication != null) setUsesAuthentication.invoke(server, value);
         else onlineModeField.setBoolean(server, value);
     }
 
-    boolean isHello(Object msg) {
+    @Override
+    public boolean isHello(Object msg) {
         return helloClass.isInstance(msg);
     }
 
-    String helloName(Object hello) throws ReflectiveOperationException {
+    @Override
+    public String helloName(Object hello) throws ReflectiveOperationException {
         return (String) helloName.invoke(hello);
     }
 
-    UUID helloProfileId(Object hello) throws ReflectiveOperationException {
-        return (UUID) helloProfileId.invoke(hello);
+    @Override
+    public UUID helloProfileId(Object hello) throws ReflectiveOperationException {
+        Object id = helloProfileId.invoke(hello);
+        if (id instanceof Optional<?> o) id = o.orElse(null);
+        return id instanceof UUID u ? u : null;
     }
 
-    int keyRequestKind(Object msg) {
+    @Override
+    public int keyRequestKind(Object msg) {
         if (msg == null) return -1;
         BooleanReader r = keyRequests.get(msg.getClass());
         if (r == null) return -1;
@@ -194,7 +241,8 @@ final class LoginInternals {
         }
     }
 
-    Object loginListener(Object connection) {
+    @Override
+    public Object loginListener(Object connection) {
         if (!connectionClass.isInstance(connection)) return null;
         try {
             Object l = getPacketListener.invoke(connection);
@@ -204,7 +252,8 @@ final class LoginInternals {
         }
     }
 
-    String loginState(Object listener) {
+    @Override
+    public String loginState(Object listener) {
         if (loginState == null || listener == null) return null;
         try {
             Object s = loginState.get(listener);
@@ -214,7 +263,8 @@ final class LoginInternals {
         }
     }
 
-    InetAddress remoteIp(Object connection, Channel channel) {
+    @Override
+    public InetAddress remoteIp(Object connection, Channel channel) {
         try {
             if (connectionClass.isInstance(connection) && getRemoteAddress.invoke(connection) instanceof InetSocketAddress a
                     && a.getAddress() != null) {
@@ -227,7 +277,18 @@ final class LoginInternals {
         return InetAddress.getLoopbackAddress();
     }
 
-    String describe() {
+    @Override
+    public String host(Object connection) {
+        if (virtualHost == null || !connectionClass.isInstance(connection)) return null;
+        try {
+            return virtualHost.get(connection) instanceof InetSocketAddress a ? a.getHostString() : null;
+        } catch (IllegalAccessException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    @Override
+    public String describe() {
         StringBuilder sb = new StringBuilder();
         for (Class<?> c : keyRequests.keySet()) {
             if (!sb.isEmpty()) sb.append(", ");

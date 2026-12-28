@@ -1,0 +1,21 @@
+modLoader = "javafml"
+loaderVersion = "[1,)"
+license = "GPL-3.0-only"
+
+[[mods]]
+modId = "veylock"
+version = "1.2.0"
+displayName = "Veylock"
+displayURL = "https://unknownofc.com/"
+authors = "unknown"
+description = "Premium, offline and Bedrock authentication with permanent UUIDs"
+
+[[mixins]]
+config = "veylock.mixins.json"
+
+[[dependencies.veylock]]
+modId = "minecraft"
+type = "required"
+versionRange = "@FORGE_MINECRAFT@"
+ordering = "NONE"
+side = "SERVER"

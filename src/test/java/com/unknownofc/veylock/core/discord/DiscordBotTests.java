@@ -40,6 +40,8 @@ public class DiscordBotTests {
         final List<DiscordBot.SocketListener> listeners = new CopyOnWriteArrayList<>();
         final List<FakeSocket> sockets = new CopyOnWriteArrayList<>();
         final List<Call> calls = new CopyOnWriteArrayList<>();
+        volatile boolean dms = true;
+        volatile int messages = 200;
 
         @Override
         public void connect(String url, DiscordBot.SocketListener listener) {
@@ -53,6 +55,8 @@ public class DiscordBotTests {
         @Override
         public CompletableFuture<DiscordBot.HttpReply> request(String method, String path, String jsonBody, String authorization) {
             calls.add(new Call(method, path, jsonBody, authorization));
+            if (path.equals("/users/@me/channels")) return CompletableFuture.completedFuture(new DiscordBot.HttpReply(dms ? 200 : 403, dms ? "{\"id\":\"777777777\"}" : "{}"));
+            if (path.equals("/channels/777777777/messages")) return CompletableFuture.completedFuture(new DiscordBot.HttpReply(messages, "{}"));
             return CompletableFuture.completedFuture(new DiscordBot.HttpReply(method.equals("POST") ? 204 : 200, "{}"));
         }
 
@@ -90,6 +94,12 @@ public class DiscordBotTests {
             public CompletableFuture<String> unlink(String userId, String userName) {
                 handled.add("unlink " + userId);
                 return CompletableFuture.completedFuture("unlinked");
+            }
+
+            @Override
+            public CompletableFuture<String> button(String token, String userId, boolean approve) {
+                handled.add("button " + token + " " + userId + " " + approve);
+                return CompletableFuture.completedFuture(approve ? "approved" : "refused");
             }
         };
         List<DiscordBot.Command> commands = List.of(new DiscordBot.Command("link", "Link", "code", "The code"),
@@ -131,6 +141,37 @@ public class DiscordBotTests {
                 + "\"data\":{\"name\":\"unlink\"},\"user\":{\"id\":\"123456789012345678\",\"username\":\"alice\"}}}");
         settle(exec);
         check(handled.contains("unlink 123456789012345678"), "bot: /unlink works (also in DMs)");
+
+        String tk = "0123456789abcdef0123456789abcdef";
+        t.calls.clear();
+        check(bot.askApproval("123456789012345678", "Is it you? @everyone", tk, "Yes", "No").get(5, TimeUnit.SECONDS), "bot: question sent");
+        check(t.calls.size() == 2 && t.calls.get(0).body().equals("{\"recipient_id\":\"123456789012345678\"}") && t.calls.get(1).body().contains("\"parse\":[]")
+                && t.calls.get(1).body().contains("\"custom_id\":\"veylock:a:" + tk + "\"") && t.calls.get(1).body().contains("\"custom_id\":\"veylock:d:" + tk + "\"")
+                && "Bot TOKEN.abc.def".equals(t.calls.get(1).auth()), "bot: private message with two buttons, no pings");
+        t.dms = false;
+        check(!bot.askApproval("123456789012345678", "x", tk, "Yes", "No").get(5, TimeUnit.SECONDS), "bot: closed DMs are reported");
+        t.dms = true;
+        t.messages = 403;
+        check(!bot.askApproval("123456789012345678", "x", tk, "Yes", "No").get(5, TimeUnit.SECONDS), "bot: refused message is reported");
+        t.messages = 200;
+        check(!bot.askApproval("12/../9", "x", tk, "Yes", "No").get(5, TimeUnit.SECONDS), "bot: strange user ids are refused");
+
+        String press = "{\"op\":0,\"t\":\"INTERACTION_CREATE\",\"s\":3,\"d\":{\"id\":\"1001\",\"token\":\"itok3\",\"type\":3,\"application_id\":\"111\","
+                + "\"data\":{\"component_type\":2,\"custom_id\":\"%s\"},\"user\":{\"id\":\"123456789012345678\",\"username\":\"alice\"}}}";
+        t.calls.clear();
+        t.last().onText(String.format(press, "veylock:a:" + tk));
+        settle(exec);
+        check(handled.contains("button " + tk + " 123456789012345678 true"), "bot: approve button");
+        check(t.calls.size() == 2 && t.calls.get(0).path().equals("/interactions/1001/itok3/callback") && t.calls.get(0).body().equals("{\"type\":6}")
+                && t.calls.get(1).path().equals("/webhooks/111/itok3/messages/@original") && t.calls.get(1).body().contains("\"components\":[]")
+                && t.calls.get(1).body().contains("approved"), "bot: the buttons disappear after the answer");
+        t.last().onText(String.format(press, "veylock:d:" + tk));
+        settle(exec);
+        check(handled.contains("button " + tk + " 123456789012345678 false"), "bot: refuse button");
+        int handledBefore = handled.size();
+        for (String id : List.of("veylock:a:xyz", "veylock:b:" + tk, "other:a:" + tk, "", "veylock:a:" + tk + "0")) t.last().onText(String.format(press, id));
+        settle(exec);
+        check(handled.size() == handledBefore, "bot: unknown buttons are ignored");
 
         int sentBefore = t.socket().sent.size();
         exec.submit(bot::heartbeatTick).get();

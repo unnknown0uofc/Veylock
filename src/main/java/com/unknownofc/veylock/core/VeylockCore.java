@@ -5,27 +5,35 @@ package com.unknownofc.veylock.core;
 import com.unknownofc.veylock.core.auth.AuthService;
 import com.unknownofc.veylock.core.auth.DiscordLinkService;
 import com.unknownofc.veylock.core.auth.EmailService;
-import com.unknownofc.veylock.core.discord.DiscordBot;
+import com.unknownofc.veylock.core.auth.TwoFactorService;
 import com.unknownofc.veylock.core.config.ConfigNode;
+import com.unknownofc.veylock.core.config.ConfigUpgrader;
 import com.unknownofc.veylock.core.config.Messages;
 import com.unknownofc.veylock.core.config.Settings;
+import com.unknownofc.veylock.core.crypto.SecretBox;
+import com.unknownofc.veylock.core.discord.DiscordBot;
+import com.unknownofc.veylock.core.discord.DiscordTransport;
 import com.unknownofc.veylock.core.mojang.MojangClient;
+import com.unknownofc.veylock.core.net.LeakedPasswords;
+import com.unknownofc.veylock.core.net.UpdateChecker;
 import com.unknownofc.veylock.core.storage.AccountStore;
 import com.unknownofc.veylock.core.storage.StorageFactory;
 import com.unknownofc.veylock.core.util.Executors2;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
-import java.util.List;
 import java.util.function.Function;
 import java.util.logging.Logger;
 
 public final class VeylockCore {
-    public static final String VERSION = "1.0.0";
+    public static final String VERSION = "1.2.0";
 
     private final Path dataFolder;
     private final Logger log;
@@ -40,7 +48,10 @@ public final class VeylockCore {
     private AuthService auth;
     private EmailService email;
     private DiscordLinkService discordLinks;
-    private DiscordBot bot;
+    private TwoFactorService twoFactor;
+    private UpdateChecker updates;
+    private boolean leakCheckReady;
+    private volatile DiscordBot bot;
     private String botKey = "";
 
     private VeylockCore(Path dataFolder, Logger log, Function<String, InputStream> resources) {
@@ -75,8 +86,39 @@ public final class VeylockCore {
         auth.standalone(standalone);
         email = new EmailService(auth, ioExecutor);
         discordLinks = new DiscordLinkService(auth);
+        twoFactor = new TwoFactorService(auth, email, SecretBox.load(dataFolder.resolve("data").resolve("secret.key")));
+        twoFactor.approver(new DiscordApprover());
+        updates = new UpdateChecker(VERSION, ioExecutor);
         configureEmail();
         configureDiscord();
+        configureLeakCheck();
+    }
+
+    private final class DiscordApprover implements TwoFactorService.Approver {
+        @Override
+        public boolean configured() {
+            return settings.discordConfigured();
+        }
+
+        @Override
+        public boolean online() {
+            DiscordBot b = bot;
+            return b != null && b.connected();
+        }
+
+        @Override
+        public CompletableFuture<Boolean> ask(String discordId, String token, String player, String address) {
+            DiscordBot b = bot;
+            if (b == null) return CompletableFuture.completedFuture(false);
+            return b.askApproval(discordId, discordText("discord-approval-text", "player", player, "ip", address, "server", settings.twoFactorIssuer),
+                    token, discordText("discord-approval-yes"), discordText("discord-approval-no"));
+        }
+    }
+
+    private void configureLeakCheck() {
+        if (!settings.passwordLeakCheck || leakCheckReady) return;
+        leakCheckReady = true;
+        auth.leakCheck(new LeakedPasswords(ioExecutor));
     }
 
     private void configureEmail() {
@@ -122,15 +164,20 @@ public final class VeylockCore {
                 new DiscordBot.Command("unlink", "Unlink your Minecraft account(s)", null, null));
         bot = new DiscordBot(s.discordToken, s.discordGuildId, commands, new DiscordBot.Handler() {
             @Override
-            public java.util.concurrent.CompletableFuture<String> link(String code, String userId, String userName) {
+            public CompletableFuture<String> link(String code, String userId, String userName) {
                 return discordLinks.redeem(code, userId, userName).thenApply(r -> discordText(r.key(), r.args()));
             }
 
             @Override
-            public java.util.concurrent.CompletableFuture<String> unlink(String userId, String userName) {
+            public CompletableFuture<String> unlink(String userId, String userName) {
                 return discordLinks.unlinkDiscord(userId).thenApply(r -> discordText(r.key(), r.args()));
             }
-        }, DiscordBot.jdkTransport(), log);
+
+            @Override
+            public CompletableFuture<String> button(String token, String userId, boolean approve) {
+                return twoFactor.decide(token, userId, approve).thenApply(r -> discordText(r.key(), r.args()));
+            }
+        }, DiscordTransport.create(), log);
         discordLinks.available(true);
         bot.start();
     }
@@ -149,6 +196,9 @@ public final class VeylockCore {
                 if (in != null) Files.copy(in, target);
             }
         }
+        try (InputStream in = resources.apply("config.yml")) {
+            if (in != null) ConfigUpgrader.upgrade(dataFolder.resolve("config.yml"), new String(in.readAllBytes(), StandardCharsets.UTF_8), log);
+        }
     }
 
     private void loadConfig() throws IOException {
@@ -158,7 +208,9 @@ public final class VeylockCore {
         }
         Settings s = new Settings(node, log);
         if (!node.missingKeys().isEmpty()) {
-            log.info("config.yml is missing " + node.missingKeys().size() + " newer option(s); defaults are used: " + node.missingKeys());
+            List<String> missing = List.copyOf(node.missingKeys());
+            log.info("config.yml does not have " + missing.size() + " option(s), their defaults are used: "
+                    + String.join(", ", missing.subList(0, Math.min(8, missing.size()))) + (missing.size() > 8 ? ", ..." : ""));
         }
         Messages m = new Messages(dataFolder, resources, s, log);
         this.settings = s;
@@ -171,6 +223,7 @@ public final class VeylockCore {
         if (auth != null) auth.settings(settings);
         configureEmail();
         configureDiscord();
+        if (auth != null) configureLeakCheck();
         if (old.storageType != settings.storageType) {
             log.warning("storage.type changed: restart the server to switch storage.");
         }
@@ -180,6 +233,7 @@ public final class VeylockCore {
         if (auth != null) auth.tick();
         if (email != null) email.tick();
         if (discordLinks != null) discordLinks.tick();
+        if (twoFactor != null) twoFactor.tick();
     }
 
     public void shutdown() {
@@ -211,6 +265,14 @@ public final class VeylockCore {
 
     public DiscordLinkService discordLinks() {
         return discordLinks;
+    }
+
+    public TwoFactorService twoFactor() {
+        return twoFactor;
+    }
+
+    public UpdateChecker updates() {
+        return updates;
     }
 
     public DiscordBot discordBot() {

@@ -8,4 +8,8 @@ public interface Audience {
   default void clearTitle() { throw null; }
   default void showBossBar(BossBar bar) { throw null; }
   default void hideBossBar(BossBar bar) { throw null; }
+  default void sendActionBar(Component message) { throw null; }
+  default void playSound(net.kyori.adventure.sound.Sound sound) { throw null; }
+  default void showDialog(net.kyori.adventure.dialog.DialogLike dialog) { throw null; }
+  default void closeDialog() { throw null; }
 }

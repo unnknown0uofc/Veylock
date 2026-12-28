@@ -3,6 +3,7 @@
 package com.unknownofc.veylock.core.storage;
 
 import com.unknownofc.veylock.api.AccountType;
+import com.unknownofc.veylock.core.util.Json;
 import com.unknownofc.veylock.core.util.UuidUtil;
 
 import java.sql.Connection;
@@ -24,7 +25,7 @@ import java.util.logging.Logger;
 public final class SqlAccountStore implements AccountStore {
     public enum Dialect { MYSQL, SQLITE }
 
-    private static final String COLUMNS = "id, name, name_lower, server_uuid, premium_uuid, type, password_hash, xuid, registered_at, last_login_at, register_ip, last_ip, email, discord_id";
+    private static final String COLUMNS = "id, name, name_lower, server_uuid, premium_uuid, type, password_hash, xuid, registered_at, last_login_at, register_ip, last_ip, email, discord_id, extras";
 
     private final Dialect dialect;
     private final String table;
@@ -80,6 +81,7 @@ public final class SqlAccountStore implements AccountStore {
                                 + "`last_ip` VARCHAR(64) NULL,"
                                 + "`email` VARCHAR(254) NULL,"
                                 + "`discord_id` VARCHAR(32) NULL,"
+                                + "`extras` TEXT NULL,"
                                 + "UNIQUE KEY `uk_" + table + "_name_lower` (`name_lower`),"
                                 + "UNIQUE KEY `uk_" + table + "_server_uuid` (`server_uuid`),"
                                 + "UNIQUE KEY `uk_" + table + "_premium_uuid` (`premium_uuid`),"
@@ -102,15 +104,17 @@ public final class SqlAccountStore implements AccountStore {
                                 + "register_ip TEXT,"
                                 + "last_ip TEXT,"
                                 + "email TEXT,"
-                                + "discord_id TEXT)");
+                                + "discord_id TEXT,"
+                                + "extras TEXT)");
                         st.executeUpdate("CREATE INDEX IF NOT EXISTS " + table + "_register_ip ON " + table + "(register_ip)");
                     }
                 }
                 return null;
             });
             pool.run(c -> {
-                addColumnIfMissing(c, "email", dialect == Dialect.MYSQL ? "VARCHAR(254) NULL" : "TEXT");
-                addColumnIfMissing(c, "discord_id", dialect == Dialect.MYSQL ? "VARCHAR(32) NULL" : "TEXT");
+                addColumnIfMissing(c, "email", dialect == Dialect.MYSQL ? "VARCHAR(254) NULL" : "TEXT", true);
+                addColumnIfMissing(c, "discord_id", dialect == Dialect.MYSQL ? "VARCHAR(32) NULL" : "TEXT", true);
+                addColumnIfMissing(c, "extras", dialect == Dialect.MYSQL ? "TEXT NULL" : "TEXT", false);
                 if (dialect == Dialect.SQLITE) {
                     try (Statement st = c.createStatement()) {
                         st.executeUpdate("CREATE INDEX IF NOT EXISTS " + table + "_email ON " + table + "(email)");
@@ -125,7 +129,7 @@ public final class SqlAccountStore implements AccountStore {
         }
     }
 
-    private void addColumnIfMissing(Connection c, String column, String type) throws SQLException {
+    private void addColumnIfMissing(Connection c, String column, String type, boolean index) throws SQLException {
         try (Statement st = c.createStatement()) {
             st.executeQuery(q("SELECT " + column + " FROM {t} WHERE 1=0")).close();
             return;
@@ -133,7 +137,7 @@ public final class SqlAccountStore implements AccountStore {
             try (Statement st = c.createStatement()) {
                 if (dialect == Dialect.MYSQL) {
                     st.executeUpdate(q("ALTER TABLE {t} ADD COLUMN `" + column + "` " + type));
-                    st.executeUpdate(q("ALTER TABLE {t} ADD INDEX `idx_" + table + "_" + column + "` (`" + column + "`)"));
+                    if (index) st.executeUpdate(q("ALTER TABLE {t} ADD INDEX `idx_" + table + "_" + column + "` (`" + column + "`)"));
                 } else {
                     st.executeUpdate(q("ALTER TABLE {t} ADD COLUMN " + column + " " + type));
                 }
@@ -184,7 +188,7 @@ public final class SqlAccountStore implements AccountStore {
     public Account insert(Account account) throws StorageException {
         try {
             return pool.run(c -> {
-                try (PreparedStatement ps = c.prepareStatement(q("INSERT INTO {t} (name, name_lower, server_uuid, premium_uuid, type, password_hash, xuid, registered_at, last_login_at, register_ip, last_ip, email, discord_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+                try (PreparedStatement ps = c.prepareStatement(q("INSERT INTO {t} (name, name_lower, server_uuid, premium_uuid, type, password_hash, xuid, registered_at, last_login_at, register_ip, last_ip, email, discord_id, extras) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
                         Statement.RETURN_GENERATED_KEYS)) {
                     fill(ps, account);
                     ps.executeUpdate();
@@ -205,9 +209,9 @@ public final class SqlAccountStore implements AccountStore {
     public void update(Account account) throws StorageException {
         try {
             int n = pool.run(c -> {
-                try (PreparedStatement ps = c.prepareStatement(q("UPDATE {t} SET name=?, name_lower=?, server_uuid=?, premium_uuid=?, type=?, password_hash=?, xuid=?, registered_at=?, last_login_at=?, register_ip=?, last_ip=?, email=?, discord_id=? WHERE id=?"))) {
+                try (PreparedStatement ps = c.prepareStatement(q("UPDATE {t} SET name=?, name_lower=?, server_uuid=?, premium_uuid=?, type=?, password_hash=?, xuid=?, registered_at=?, last_login_at=?, register_ip=?, last_ip=?, email=?, discord_id=?, extras=? WHERE id=?"))) {
                     fill(ps, account);
-                    ps.setLong(14, account.id);
+                    ps.setLong(15, account.id);
                     return ps.executeUpdate();
                 }
             });
@@ -234,10 +238,12 @@ public final class SqlAccountStore implements AccountStore {
     @Override
     public int countByRegisterIp(String ip) throws StorageException {
         if (ip == null) return 0;
+        String net = Account.network(ip);
+        boolean prefix = !net.equals(ip);
         try {
             return pool.run(c -> {
-                try (PreparedStatement ps = c.prepareStatement(q("SELECT COUNT(*) FROM {t} WHERE register_ip=?"))) {
-                    ps.setString(1, ip);
+                try (PreparedStatement ps = c.prepareStatement(q("SELECT COUNT(*) FROM {t} WHERE register_ip" + (prefix ? " LIKE ?" : "=?")))) {
+                    ps.setString(1, prefix ? net + "%" : ip);
                     try (ResultSet rs = ps.executeQuery()) {
                         return rs.next() ? rs.getInt(1) : 0;
                     }
@@ -286,6 +292,26 @@ public final class SqlAccountStore implements AccountStore {
                 List<Account> out = new ArrayList<>();
                 try (PreparedStatement ps = c.prepareStatement(q("SELECT " + COLUMNS + " FROM {t} WHERE discord_id=?"))) {
                     ps.setString(1, discordId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) out.add(read(rs));
+                    }
+                }
+                return out;
+            });
+        } catch (SQLException e) {
+            throw new StorageException("Database error: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public List<Account> findByAddress(String ip, int limit) throws StorageException {
+        if (ip == null) return new ArrayList<>();
+        try {
+            return pool.run(c -> {
+                List<Account> out = new ArrayList<>();
+                try (PreparedStatement ps = c.prepareStatement(q("SELECT " + COLUMNS + " FROM {t} WHERE last_ip=? OR register_ip=? ORDER BY last_login_at DESC LIMIT " + Math.max(1, limit)))) {
+                    ps.setString(1, ip);
+                    ps.setString(2, ip);
                     try (ResultSet rs = ps.executeQuery()) {
                         while (rs.next()) out.add(read(rs));
                     }
@@ -356,6 +382,7 @@ public final class SqlAccountStore implements AccountStore {
         setNullable(ps, 11, a.lastIp);
         setNullable(ps, 12, a.email);
         setNullable(ps, 13, a.discordId);
+        setNullable(ps, 14, a.extras().isEmpty() ? null : Json.write(a.extras()));
     }
 
     private static void setNullable(PreparedStatement ps, int i, String v) throws SQLException {
@@ -379,6 +406,14 @@ public final class SqlAccountStore implements AccountStore {
         a.lastIp = rs.getString("last_ip");
         a.email = rs.getString("email");
         a.discordId = rs.getString("discord_id");
+        String extras = rs.getString("extras");
+        if (extras != null && !extras.isBlank()) {
+            try {
+                a.extras(Json.parseObject(extras));
+            } catch (IllegalArgumentException e) {
+                throw new SQLException("Damaged 'extras' value of account #" + a.id, e);
+            }
+        }
         return a;
     }
 

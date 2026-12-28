@@ -1,0 +1,5 @@
+# ┌─────────────────────────────────────────────────────────────────────────┐
+#   Edition for Minecraft 1.8 to 1.18.2
+#   Players log in with /login and /register in the chat. These versions have
+#   no login window and no server links, so login.window and links do nothing.
+# └─────────────────────────────────────────────────────────────────────────┘

@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.unknownofc.veylock.core.crypto;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 public final class Hmac {
     public static final int LENGTH = 32;

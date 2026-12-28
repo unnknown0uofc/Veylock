@@ -5,5 +5,7 @@ package com.unknownofc.veylock.api;
 public enum AuthState {
     AUTHENTICATED,
     NEED_LOGIN,
-    NEED_REGISTER
+    NEED_REGISTER,
+    NEED_SECOND_FACTOR,
+    NEED_SECOND_FACTOR_SETUP
 }

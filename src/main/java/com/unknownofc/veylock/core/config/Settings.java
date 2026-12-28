@@ -5,6 +5,7 @@ package com.unknownofc.veylock.core.config;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -43,6 +44,9 @@ public final class Settings {
     public final boolean allowCrackedOnPremiumNames;
     public final int secondAttemptSeconds;
     public final boolean allowNameClaim;
+    public final boolean premiumReconnect;
+    public final Set<String> premiumHosts;
+    public final Set<String> offlineHosts;
     public final ApiFailurePolicy apiFailurePolicy;
     public final int lookupCacheMinutes;
     public final int negativeCacheMinutes;
@@ -57,12 +61,25 @@ public final class Settings {
     public final int lockoutAfterKicks;
     public final int lockoutMinutes;
     public final int reminderSeconds;
+    public final boolean loginWindow;
+    public final boolean lastLoginNotice;
+    public final List<String> allowedCommands;
+
+    public final boolean twoFactorEnabled;
+    public final String twoFactorIssuer;
+    public final int twoFactorTrustMinutes;
+    public final boolean twoFactorAskVerified;
 
     public final boolean confirmPassword;
     public final int minPasswordLength;
     public final int maxPasswordLength;
     public final int maxAccountsPerIp;
     public final Set<String> blockedPasswords;
+    public final boolean passwordNeedsLetter;
+    public final boolean passwordNeedsDigit;
+    public final boolean passwordNeedsUppercase;
+    public final boolean passwordNeedsSymbol;
+    public final boolean passwordLeakCheck;
 
     public final Pattern nameRegex;
     public final boolean blockLookalikeNames;
@@ -72,7 +89,9 @@ public final class Settings {
     public final int maxJoinsPerIpPerMinute;
 
     public final List<String> authServers;
-    public final String afterLoginServer;
+    public final List<String> afterLoginServers;
+    public final boolean afterLoginLeastPlayers;
+    public final boolean returnToLastServer;
     public final boolean blockServerSwitchBeforeLogin;
     public final int backendCheckSeconds;
 
@@ -84,6 +103,16 @@ public final class Settings {
     public final boolean lockBossbar;
     public final boolean lockHideFromOthers;
     public final boolean lockProtectFromDamage;
+    public final boolean lockActionbar;
+    public final boolean lockSounds;
+    public final boolean lockHideLocation;
+    public final String lockLocation;
+    public final boolean lockDelayJoinMessage;
+
+    public final List<String> afterLoginActions;
+    public final List<String> afterRegisterActions;
+    public final Map<String, String> serverLinks;
+    public final boolean updateCheck;
 
     public final List<String> loginAliases;
     public final List<String> registerAliases;
@@ -112,6 +141,9 @@ public final class Settings {
     public final String mailServerName;
     public final int emailCodeMinutes;
     public final int maxAccountsPerEmail;
+    public final Set<String> emailAllowedDomains;
+    public final Set<String> emailBlockedDomains;
+    public final boolean emailReminder;
 
     public final boolean discordEnabled;
     public final String discordToken;
@@ -125,6 +157,7 @@ public final class Settings {
         bedrockLanguage = c.getString("bedrock-language", "en").toLowerCase(Locale.ROOT).trim();
         paperMode = parseEnum(PaperMode.class, c.getString("mode", "auto"), PaperMode.AUTO, "mode", log);
         debug = c.getBoolean("debug", false);
+        updateCheck = c.getBoolean("update-check", true);
 
         storageType = parseEnum(StorageType.class, c.getString("storage.type", "FILE"), StorageType.FILE, "storage.type", log);
         mysqlHost = c.getString("storage.mysql.host", "localhost");
@@ -146,13 +179,16 @@ public final class Settings {
         allowCrackedOnPremiumNames = c.getBoolean("premium.allow-cracked-on-premium-names", true);
         secondAttemptSeconds = clamp(c.getInt("premium.second-attempt-seconds", 180), 10, 3600);
         allowNameClaim = c.getBoolean("premium.allow-name-claim", true);
+        premiumReconnect = c.getBoolean("premium.allow-reconnect", true);
+        premiumHosts = lower(c.getStringList("premium.premium-only-domains"));
+        offlineHosts = lower(c.getStringList("premium.offline-domains"));
         apiFailurePolicy = parseEnum(ApiFailurePolicy.class, c.getString("premium.on-api-failure", "CRACKED"), ApiFailurePolicy.CRACKED, "premium.on-api-failure", log);
         lookupCacheMinutes = clamp(c.getInt("premium.lookup-cache-minutes", 360), 1, 10080);
         negativeCacheMinutes = clamp(c.getInt("premium.negative-cache-minutes", 30), 1, 10080);
 
         bedrockAutoLogin = c.getBoolean("bedrock.auto-login", true);
 
-        sessionMinutes = clamp(c.getInt("cracked.session-minutes", 30), 0, 43200);
+        sessionMinutes = clamp(c.getInt("cracked.session-minutes", 0), 0, 43200);
         strictNameCase = c.getBoolean("cracked.strict-name-case", false);
 
         loginTimeoutSeconds = clamp(c.getInt("login.timeout-seconds", 90), 15, 3600);
@@ -160,14 +196,28 @@ public final class Settings {
         lockoutAfterKicks = clamp(c.getInt("login.lockout-after-kicks", 3), 1, 100);
         lockoutMinutes = clamp(c.getInt("login.lockout-minutes", 10), 1, 1440);
         reminderSeconds = clamp(c.getInt("login.reminder-seconds", 10), 2, 600);
+        loginWindow = c.getBoolean("login.window", true);
+        lastLoginNotice = c.getBoolean("login.last-login-notice", true);
+        allowedCommands = c.getStringList("login.allowed-commands").stream().map(s -> s.toLowerCase(Locale.ROOT).replace("/", "").trim())
+                .filter(s -> !s.isEmpty() && s.indexOf(' ') < 0).distinct().toList();
+
+        twoFactorEnabled = c.getBoolean("two-factor.enabled", true);
+        twoFactorIssuer = c.getString("two-factor.issuer", "Minecraft Server").replaceAll("[:\\r\\n]", " ").trim();
+        twoFactorTrustMinutes = clamp(c.getInt("two-factor.trust-minutes", 720), 0, 43200);
+        twoFactorAskVerified = c.getBoolean("two-factor.ask-premium-and-bedrock", true);
 
         confirmPassword = c.getBoolean("register.confirm-password", true);
         minPasswordLength = clamp(c.getInt("register.min-password-length", 6), 3, 64);
-        maxPasswordLength = clamp(c.getInt("register.max-password-length", 64), minPasswordLength, 128);
+        maxPasswordLength = clamp(c.getInt("register.max-password-length", 64), minPasswordLength, 72);
         maxAccountsPerIp = clamp(c.getInt("register.max-accounts-per-ip", 3), 0, 1000);
         Set<String> bp = new LinkedHashSet<>();
         for (String s : c.getStringList("register.blocked-passwords")) bp.add(s.toLowerCase(Locale.ROOT));
         blockedPasswords = Set.copyOf(bp);
+        passwordNeedsLetter = c.getBoolean("register.require-letter", false);
+        passwordNeedsDigit = c.getBoolean("register.require-digit", false);
+        passwordNeedsUppercase = c.getBoolean("register.require-uppercase", false);
+        passwordNeedsSymbol = c.getBoolean("register.require-symbol", false);
+        passwordLeakCheck = c.getBoolean("register.check-leaked-passwords", false);
 
         Pattern p;
         String regex = c.getString("names.regex", "^[a-zA-Z0-9_]{3,16}$");
@@ -185,7 +235,9 @@ public final class Settings {
         maxJoinsPerIpPerMinute = clamp(c.getInt("security.max-joins-per-ip-per-minute", 12), 0, 1000);
 
         authServers = List.copyOf(c.getStringList("proxy.auth-servers"));
-        afterLoginServer = c.getString("proxy.after-login-server", "").trim();
+        afterLoginServers = c.getStringList("proxy.after-login-server").stream().map(String::trim).filter(s -> !s.isEmpty()).distinct().toList();
+        afterLoginLeastPlayers = c.getString("proxy.after-login-choice", "first").trim().equalsIgnoreCase("least-players");
+        returnToLastServer = c.getBoolean("proxy.return-to-last-server", false);
         blockServerSwitchBeforeLogin = c.getBoolean("proxy.block-server-switch-before-login", true);
         backendCheckSeconds = clamp(c.getInt("proxy.backend-check-seconds", 6), 2, 60);
 
@@ -197,6 +249,15 @@ public final class Settings {
         lockBossbar = c.getBoolean("lock.bossbar", true);
         lockHideFromOthers = c.getBoolean("lock.hide-from-others", false);
         lockProtectFromDamage = c.getBoolean("lock.protect-from-damage", true);
+        lockActionbar = c.getBoolean("lock.actionbar", false);
+        lockSounds = c.getBoolean("lock.sounds", true);
+        lockHideLocation = c.getBoolean("lock.hide-location", true);
+        lockLocation = c.getString("lock.location", "").trim();
+        lockDelayJoinMessage = c.getBoolean("lock.delay-join-message", true);
+
+        afterLoginActions = List.copyOf(c.getStringList("actions.login"));
+        afterRegisterActions = List.copyOf(c.getStringList("actions.register"));
+        serverLinks = java.util.Collections.unmodifiableMap(c.getStringMap("links"));
 
         loginAliases = aliases(c.getStringList("commands.login"), List.of("login", "l", "log"));
         registerAliases = aliases(c.getStringList("commands.register"), List.of("register", "reg"));
@@ -227,6 +288,9 @@ public final class Settings {
         mailServerName = c.getString("email.server-name", "our Minecraft server").replaceAll("[\\r\\n]", "").trim();
         emailCodeMinutes = clamp(c.getInt("email.code-minutes", 10), 2, 60);
         maxAccountsPerEmail = clamp(c.getInt("email.max-accounts-per-email", 3), 1, 100);
+        emailAllowedDomains = lower(c.getStringList("email.allowed-domains"));
+        emailBlockedDomains = lower(c.getStringList("email.blocked-domains"));
+        emailReminder = c.getBoolean("email.remind-to-link", true);
 
         discordEnabled = c.getBoolean("discord.enabled", false);
         discordToken = c.getString("discord.bot-token", "").trim();
@@ -248,6 +312,12 @@ public final class Settings {
 
     public boolean discordConfigured() {
         return discordEnabled && discordToken.length() > 20;
+    }
+
+    private static Set<String> lower(List<String> values) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String v : values) if (!v.isBlank()) out.add(v.trim().toLowerCase(Locale.ROOT));
+        return Set.copyOf(out);
     }
 
     private static List<String> aliases(List<String> configured, List<String> def) {

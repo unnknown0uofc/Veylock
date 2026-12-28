@@ -6,4 +6,5 @@ public interface Logger {
   void warn(String msg, Throwable t);
   void error(String msg);
   void error(String msg, Throwable t);
+  boolean isDebugEnabled();
 }

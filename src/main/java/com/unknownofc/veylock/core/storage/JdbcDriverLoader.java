@@ -2,21 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.unknownofc.veylock.core.storage;
 
+import com.unknownofc.veylock.core.net.Web;
+
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.sql.Driver;
-import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.logging.Logger;
@@ -85,17 +83,16 @@ public final class JdbcDriverLoader {
     }
 
     private static void downloadVerified(Artifact a, Path target) throws StorageException {
-        HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NORMAL).build();
+        Web web = new Web(10, null);
         Path tmp = target.resolveSibling(target.getFileName() + ".part");
         try {
-            String expectedSha1 = http.send(HttpRequest.newBuilder(URI.create(a.url(".jar.sha1"))).timeout(Duration.ofSeconds(20)).build(),
-                    HttpResponse.BodyHandlers.ofString()).body().trim().split("\\s+")[0].toLowerCase(Locale.ROOT);
+            String expectedSha1;
+            try (InputStream in = web.open(a.url(".jar.sha1"), 20)) {
+                expectedSha1 = new String(in.readNBytes(200), StandardCharsets.UTF_8).trim().split("\\s+")[0].toLowerCase(Locale.ROOT);
+            }
             if (!expectedSha1.matches("[0-9a-f]{40}")) throw new IOException("bad checksum file");
-            HttpResponse<InputStream> res = http.send(HttpRequest.newBuilder(URI.create(a.url(".jar"))).timeout(Duration.ofSeconds(120)).build(),
-                    HttpResponse.BodyHandlers.ofInputStream());
-            if (res.statusCode() != 200) throw new IOException("HTTP " + res.statusCode());
             MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-            try (InputStream in = res.body(); var out = Files.newOutputStream(tmp)) {
+            try (InputStream in = web.open(a.url(".jar"), 120); var out = Files.newOutputStream(tmp)) {
                 byte[] buf = new byte[16384];
                 int n;
                 while ((n = in.read(buf)) > 0) {

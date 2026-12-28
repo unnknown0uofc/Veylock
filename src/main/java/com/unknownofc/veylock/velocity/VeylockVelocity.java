@@ -3,6 +3,30 @@
 package com.unknownofc.veylock.velocity;
 
 import com.google.inject.Inject;
+import com.unknownofc.veylock.api.AccountType;
+import com.unknownofc.veylock.api.LoginMethod;
+import com.unknownofc.veylock.api.VeylockApi;
+import com.unknownofc.veylock.common.AuthRuntime;
+import com.unknownofc.veylock.common.BridgeProtocol;
+import com.unknownofc.veylock.common.ClientSupport;
+import com.unknownofc.veylock.common.FloodgateHook;
+import com.unknownofc.veylock.common.LogFilter;
+import com.unknownofc.veylock.common.LuckPermsHook;
+import com.unknownofc.veylock.common.PlatformAdapter;
+import com.unknownofc.veylock.common.Sender;
+import com.unknownofc.veylock.common.Slf4jLogger;
+import com.unknownofc.veylock.common.Text;
+import com.unknownofc.veylock.common.Window;
+import com.unknownofc.veylock.common.Windows;
+import com.unknownofc.veylock.core.VeylockCore;
+import com.unknownofc.veylock.core.auth.AuthResult;
+import com.unknownofc.veylock.core.auth.AuthService;
+import com.unknownofc.veylock.core.auth.AuthSession;
+import com.unknownofc.veylock.core.auth.LoginContext;
+import com.unknownofc.veylock.core.auth.ProfileResolution;
+import com.unknownofc.veylock.core.config.Settings;
+import com.unknownofc.veylock.core.crypto.Hmac;
+import com.unknownofc.veylock.core.crypto.SecretBox;
 import com.velocitypowered.api.command.CommandMeta;
 import com.velocitypowered.api.command.CommandSource;
 import com.velocitypowered.api.command.SimpleCommand;
@@ -31,22 +55,6 @@ import com.velocitypowered.api.proxy.messages.MinecraftChannelIdentifier;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
 import com.velocitypowered.api.scheduler.ScheduledTask;
 import com.velocitypowered.api.util.GameProfile;
-import com.unknownofc.veylock.api.AccountType;
-import com.unknownofc.veylock.api.VeylockApi;
-import com.unknownofc.veylock.common.AuthRuntime;
-import com.unknownofc.veylock.common.BridgeProtocol;
-import com.unknownofc.veylock.common.FloodgateHook;
-import com.unknownofc.veylock.common.PlatformAdapter;
-import com.unknownofc.veylock.common.Sender;
-import com.unknownofc.veylock.common.Text;
-import com.unknownofc.veylock.core.VeylockCore;
-import com.unknownofc.veylock.core.auth.AuthService;
-import com.unknownofc.veylock.core.auth.AuthSession;
-import com.unknownofc.veylock.core.auth.LoginContext;
-import com.unknownofc.veylock.core.auth.PreLoginDecision;
-import com.unknownofc.veylock.core.auth.ProfileResolution;
-import com.unknownofc.veylock.core.config.Settings;
-import com.unknownofc.veylock.core.crypto.Hmac;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.title.Title;
 import org.slf4j.Logger;
@@ -71,6 +79,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 public final class VeylockVelocity {
+    private static final String LAST_SERVER = "ls";
+    private static final long SILENT_MS = 60_000;
+
+    private record Arrival(UUID uuid, InetSocketAddress address) {
+    }
+
     private record Pending(LoginContext ctx, long created) {
     }
 
@@ -83,15 +97,45 @@ public final class VeylockVelocity {
     private record BackendWait(long deadline, String server) {
     }
 
+    private final class Waiting implements Windows.View {
+        final Player player;
+        final AuthSession session;
+        final CompletableFuture<AuthResult> done = new CompletableFuture<>();
+        volatile long lastAlive = System.currentTimeMillis();
+
+        Waiting(Player player, AuthSession session) {
+            this.player = player;
+            this.session = session;
+        }
+
+        @Override
+        public void show(Window window) {
+            if (!done.isDone() && !dialogs.show(player, window)) done.complete(AuthResult.kick("kick-internal"));
+        }
+
+        @Override
+        public void close() {
+            dialogs.clear(player);
+        }
+
+        @Override
+        public void finished(AuthResult result) {
+            done.complete(result);
+        }
+    }
+
     private final ProxyServer proxy;
     private final Logger slf4j;
     private final Path dataDir;
     private final MinecraftChannelIdentifier channel = MinecraftChannelIdentifier.create("veylock", "main");
     private final Map<InboundConnection, Pending> contexts = new ConcurrentHashMap<>();
-    private final Map<UUID, Resolved> resolutions = new ConcurrentHashMap<>();
-    private final Map<UUID, Denial> denials = new ConcurrentHashMap<>();
+    private final Map<Arrival, Resolved> resolutions = new ConcurrentHashMap<>();
+    private final Map<Arrival, Denial> denials = new ConcurrentHashMap<>();
+    private final Map<String, Long> silentServers = new ConcurrentHashMap<>();
     private final Map<UUID, BackendWait> awaitingBackend = new ConcurrentHashMap<>();
     private final Set<UUID> welcomed = ConcurrentHashMap.newKeySet();
+    private final Map<Player, Waiting> waiting = new ConcurrentHashMap<>();
+    private final Map<UUID, String> freshOn = new ConcurrentHashMap<>();
 
     private final Map<Player, AuthSession> byConnection = java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
     private final Adapter adapter = new Adapter();
@@ -101,6 +145,9 @@ public final class VeylockVelocity {
     private AuthRuntime runtime;
     private FloodgateHook floodgate;
     private BridgeProtocol bridge;
+    private DialogLink dialogs;
+    private BackendHold hold;
+    private ClientSupport clients;
     private ScheduledTask ticker;
     private volatile boolean ready;
     private volatile Set<String> allowedCommands = Set.of();
@@ -114,7 +161,7 @@ public final class VeylockVelocity {
 
     @Subscribe
     public void onInit(ProxyInitializeEvent event) {
-        log = JulBridge.create(slf4j);
+        log = new Slf4jLogger(slf4j);
         try {
             ClassLoader cl = getClass().getClassLoader();
             core = VeylockCore.configOnly(dataDir, log, cl::getResourceAsStream);
@@ -126,6 +173,14 @@ public final class VeylockVelocity {
             VeylockApi.Holder.register(runtime);
             proxy.getChannelRegistrar().register(channel);
             registerCommands();
+            clients = ClientSupport.detect(cl);
+            dialogs = createDialogs();
+            hold = createHold();
+            LuckPermsHook.install(cl, this, core::settings, log);
+            LogFilter.install(core::settings, name -> {
+                AuthSession s = core.auth().sessionByName(name);
+                return s != null && !s.isAuthenticated();
+            }, log);
             ticker = proxy.getScheduler().buildTask(this, this::tick).delay(1, TimeUnit.SECONDS).repeat(1, TimeUnit.SECONDS).schedule();
             ready = true;
             if (proxy.getConfiguration().isOnlineMode()) {
@@ -135,7 +190,7 @@ public final class VeylockVelocity {
             Settings s = core.settings();
             log.info("Veylock " + VeylockCore.VERSION + " by " + AuthRuntime.AUTHOR + " (" + AuthRuntime.WEBSITE + ")");
             log.info("Veylock " + VeylockCore.VERSION + " ready on Velocity | storage: " + core.auth().store().describe()
-                    + " | premium uuid: " + s.premiumUuidMode + " | auth servers: " + (s.authServers.isEmpty() ? "none (in-place lock on backends)" : s.authServers));
+                    + " | premium uuid: " + s.premiumUuidMode + " | login window: " + (dialogs == null ? "not available" : s.loginWindow ? "on" : "off") + " | auth servers: " + (s.authServers.isEmpty() ? "none (in-place lock on backends)" : s.authServers));
             log.info("Backend secret: copy the content of " + dataDir.resolve("proxy-secret.txt") + " to backend.proxy-secret on every Paper server.");
         } catch (Throwable t) {
             ready = false;
@@ -151,6 +206,39 @@ public final class VeylockVelocity {
         VeylockApi.Holder.unregister(runtime);
     }
 
+    private DialogLink createDialogs() {
+        try {
+            return new DialogLink(proxy.getClass().getClassLoader(), (player, action, values) -> {
+                if (!ready) return;
+                Waiting w = waiting.get(player);
+                AuthSession s = w != null ? w.session : byConnection.get(player);
+                Windows.View view = w != null ? w : s == null ? null : adapter.view(s);
+                if (s != null && view != null && (w == null || !w.done.isDone())) runtime.windows().click(s, action, values, view);
+            });
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+            log.info("The login window is not available on this Velocity version (" + e + "): players log in with chat commands.");
+            return null;
+        }
+    }
+
+    private BackendHold createHold() {
+        try {
+            return new BackendHold(proxy.getClass().getClassLoader());
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+            log.warning("Players who are not logged in cannot be held back on this Velocity version (" + e + "): install Veylock on every server they can reach.");
+            return null;
+        }
+    }
+
+    private void release(Player p) {
+        if (hold != null) hold.release(p);
+    }
+
+    private boolean canUseWindows(Player p, AuthSession s) {
+        return dialogs != null && core.settings().loginWindow && !s.bedrock
+                && p.getProtocolVersion().getProtocol() >= ClientSupport.DIALOG_PROTOCOL && !clients.bedrock(p.getUniqueId());
+    }
+
     private String loadOrCreateSecret() throws java.io.IOException {
         Path file = dataDir.resolve("proxy-secret.txt");
         if (Files.exists(file)) {
@@ -159,6 +247,7 @@ public final class VeylockVelocity {
         }
         String secret = Hmac.randomSecret();
         Files.writeString(file, secret + "\n", StandardCharsets.UTF_8);
+        SecretBox.ownerOnly(file);
         return secret;
     }
 
@@ -174,6 +263,9 @@ public final class VeylockVelocity {
         registerPlayerCommand("cracked", List.of("cracked"), null);
         registerPlayerCommand("email", List.of("email"), allowed);
         registerPlayerCommand("discord", List.of("discord"), null);
+        registerPlayerCommand("2fa", List.of("2fa", "twofactor"), allowed);
+        registerPlayerCommand("account", List.of("account"), null);
+        allowed.addAll(s.allowedCommands);
         CommandMeta adminMeta = proxy.getCommandManager().metaBuilder("veylock").aliases("vlock").plugin(this).build();
         proxy.getCommandManager().register(adminMeta, new AdminCommand());
         allowedCommands = Set.copyOf(allowed);
@@ -196,13 +288,19 @@ public final class VeylockVelocity {
             contexts.values().removeIf(p -> now - p.created > 60_000);
             resolutions.values().removeIf(r -> now - r.created > 60_000);
             denials.values().removeIf(d -> now - d.created > 60_000);
+            for (Waiting w : waiting.values()) {
+                if (now - w.lastAlive < 10_000) continue;
+                w.lastAlive = now;
+                dialogs.keepAlive(w.player);
+            }
             for (Map.Entry<UUID, BackendWait> e : awaitingBackend.entrySet()) {
                 if (now < e.getValue().deadline) continue;
                 awaitingBackend.remove(e.getKey());
+                silentServers.put(e.getValue().server, now + SILENT_MS);
                 AuthSession s = runtime.auth().session(e.getKey());
                 if (s == null || s.isAuthenticated()) continue;
-                log.severe("Server '" + e.getValue().server + "' did not answer Veylock: install Veylock there (mode: backend) with the same proxy-secret, "
-                        + "or configure proxy.auth-servers. The player was disconnected so they cannot play without logging in.");
+                log.severe("Server '" + e.getValue().server + "' did not answer Veylock, so the player was disconnected (nothing they did reached that server). "
+                        + "Install the Veylock plugin there with the same proxy-secret, or set proxy.auth-servers (Fabric, NeoForge and Forge servers need that for clients without the login window).");
                 proxy.getPlayer(e.getKey()).ifPresent(p -> p.disconnect(Text.parse(runtime.msg(s, "kick-backend-missing"))));
             }
         } catch (Throwable t) {
@@ -235,30 +333,94 @@ public final class VeylockVelocity {
         if (bridge == null) return;
         Optional<ServerConnection> conn = player.getCurrentServer();
         if (conn.isEmpty()) return;
+        boolean fresh = s != null && s.isAuthenticated() && conn.get().getServerInfo().getName().equals(freshOn.get(player.getUniqueId()));
         BridgeProtocol.State state = new BridgeProtocol.State(player.getUniqueId(), s != null && s.isAuthenticated(),
-                s == null ? null : (s.bedrock ? AccountType.BEDROCK : s.type()), s == null ? null : s.method(), player.getUsername());
+                s == null ? null : (s.bedrock ? AccountType.BEDROCK : s.type()), s == null ? null : s.method(), player.getUsername(),
+                fresh, runtime.visualKey(s));
         conn.get().sendPluginMessage(channel, bridge.encodeState(state));
     }
 
-    private void routeAfterLogin(Player p) {
+    private CompletableFuture<String> lastServer(AuthSession s) {
+        if (!core.settings().returnToLastServer || s.accountId() == null) return CompletableFuture.completedFuture(null);
+        return runtime.auth().findAccount("#" + s.accountId()).thenApply(a -> a == null || a.extra(LAST_SERVER) == null ? null : String.valueOf(a.extra(LAST_SERVER)))
+                .exceptionally(t -> null);
+    }
+
+    private void rememberServer(Player p, AuthSession s) {
+        if (!core.settings().returnToLastServer || s.accountId() == null || !s.isAuthenticated()) return;
+        RegisteredServer server = p.getCurrentServer().map(ServerConnection::getServer).orElse(null);
+        if (server == null || isAuthServer(server)) return;
+        String name = server.getServerInfo().getName();
+        long id = s.accountId();
+        runtime.auth().withStore(st -> {
+            var a = st.findById(id);
+            if (a != null && !name.equals(a.extra(LAST_SERVER))) {
+                a.extra(LAST_SERVER, name);
+                st.update(a);
+            }
+            return null;
+        });
+    }
+
+    private List<RegisteredServer> targets(String last) {
+        Settings s = core.settings();
+        List<RegisteredServer> out = new ArrayList<>();
+        if (last != null) proxy.getServer(last).ifPresent(out::add);
+        List<RegisteredServer> listed = new ArrayList<>();
+        for (String name : s.afterLoginServers) proxy.getServer(name).ifPresent(listed::add);
+        if (s.afterLoginLeastPlayers) listed.sort(java.util.Comparator.comparingInt(r -> r.getPlayersConnected().size()));
+        for (RegisteredServer r : listed) if (!out.contains(r)) out.add(r);
+        for (String name : proxy.getConfiguration().getAttemptConnectionOrder()) {
+            proxy.getServer(name).ifPresent(r -> {
+                if (!out.contains(r)) out.add(r);
+            });
+        }
+        out.removeIf(this::isAuthServer);
+        return out;
+    }
+
+    private void routeAfterLogin(Player p, AuthSession session) {
         Settings s = core.settings();
         if (s.authServers.isEmpty()) return;
         Optional<ServerConnection> current = p.getCurrentServer();
         if (current.isPresent() && !isAuthServer(current.get().getServer())) return;
-        RegisteredServer target = null;
-        if (!s.afterLoginServer.isEmpty()) target = proxy.getServer(s.afterLoginServer).orElse(null);
-        if (target == null) {
-            for (String name : proxy.getConfiguration().getAttemptConnectionOrder()) {
-                if (s.authServers.stream().anyMatch(a -> a.equalsIgnoreCase(name))) continue;
-                Optional<RegisteredServer> rs = proxy.getServer(name);
-                if (rs.isPresent()) {
-                    target = rs.get();
-                    break;
-                }
+        lastServer(session).thenAccept(last -> {
+            List<RegisteredServer> order = targets(last);
+            if (order.isEmpty()) {
+                log.warning("No server to send " + p.getUsername() + " to after login: set proxy.after-login-server or Velocity's try list.");
+                return;
             }
+            connect(p, order, 0);
+        });
+    }
+
+    private void connect(Player p, List<RegisteredServer> order, int i) {
+        if (i >= order.size() || !p.isActive()) return;
+        if (i == order.size() - 1) {
+            p.createConnectionRequest(order.get(i)).fireAndForget();
+            return;
         }
-        if (target != null) p.createConnectionRequest(target).fireAndForget();
-        else log.warning("No server to send " + p.getUsername() + " to after login: set proxy.after-login-server or Velocity's try list.");
+        p.createConnectionRequest(order.get(i)).connect().whenComplete((r, err) -> {
+            if (err != null || !r.isSuccessful()) connect(p, order, i + 1);
+        });
+    }
+
+    private CompletableFuture<Void> closeOld(ProfileResolution r) {
+        Player old = proxy.getPlayer(r.uuid()).orElse(null);
+        if (old == null) return CompletableFuture.completedFuture(null);
+        AuthSession s = runtime.auth().session(r.uuid());
+        boolean waitingLogin = s != null && !s.isAuthenticated();
+        boolean verified = r.type() == AccountType.PREMIUM && r.method() == LoginMethod.PREMIUM_AUTO && core.settings().premiumReconnect;
+        if (!waitingLogin && !verified) return CompletableFuture.completedFuture(null);
+        old.disconnect(kickText("kick-replaced"));
+        CompletableFuture<Void> gone = new CompletableFuture<>();
+        awaitGone(r.uuid(), gone, 40);
+        return gone;
+    }
+
+    private void awaitGone(UUID id, CompletableFuture<Void> gone, int tries) {
+        if (tries <= 0 || proxy.getPlayer(id).isEmpty()) gone.complete(null);
+        else proxy.getScheduler().buildTask(this, () -> awaitGone(id, gone, tries - 1)).delay(50, TimeUnit.MILLISECONDS).schedule();
     }
 
     @Subscribe(order = PostOrder.LATE)
@@ -277,7 +439,8 @@ public final class VeylockVelocity {
             InboundConnection conn = event.getConnection();
             String name = event.getUsername();
             AuthService auth = runtime.auth();
-            auth.decide(name, event.getUniqueId(), address(conn), auth.onlineState(name)).whenComplete((d, err) -> {
+            String host = conn.getVirtualHost().map(InetSocketAddress::getHostString).orElse(null);
+            auth.decide(name, event.getUniqueId(), address(conn), auth.onlineState(name), host).whenComplete((d, err) -> {
                 try {
                     if (err != null || d == null) {
                         if (err != null) log.log(Level.WARNING, "Pre-login failed for " + name, err);
@@ -323,6 +486,7 @@ public final class VeylockVelocity {
             InetAddress ip = address(conn);
             AuthService auth = runtime.auth();
             UUID id = profile.getId();
+            Arrival arrival = new Arrival(id, conn.getRemoteAddress());
             boolean bedrock = floodgate != null && floodgate.isBedrock(id);
             CompletableFuture<ProfileResolution> future;
             if (bedrock) {
@@ -333,22 +497,22 @@ public final class VeylockVelocity {
             } else {
                 future = auth.resolveCracked(ctx, event.getUsername(), ip);
             }
-            future.whenComplete((r, err) -> {
+            future.thenCompose(r -> r == null || r.denied() ? CompletableFuture.completedFuture(r) : closeOld(r).thenApply(v -> r)).whenComplete((r, err) -> {
                 try {
                     if (err != null || r == null) {
                         if (err != null) log.log(Level.WARNING, "Profile resolution failed for " + event.getUsername(), err);
-                        denials.put(id, new Denial("kick-internal", new Object[0], System.currentTimeMillis()));
+                        denials.put(arrival, new Denial("kick-internal", new Object[0], System.currentTimeMillis()));
                     } else if (r.denied()) {
-                        denials.put(id, new Denial(r.denyKey(), r.denyArgs(), System.currentTimeMillis()));
+                        denials.put(arrival, new Denial(r.denyKey(), r.denyArgs(), System.currentTimeMillis()));
                     } else {
                         if (!r.bedrock()) {
                             event.setGameProfile(profile.withId(r.uuid()).withName(r.name()));
                         }
-                        resolutions.put(r.uuid(), new Resolved(r, ip, System.currentTimeMillis()));
+                        resolutions.put(new Arrival(r.uuid(), conn.getRemoteAddress()), new Resolved(r, ip, System.currentTimeMillis()));
                     }
                 } catch (Throwable t) {
                     log.log(Level.WARNING, "Profile handling failed", t);
-                    denials.put(id, new Denial("kick-internal", new Object[0], System.currentTimeMillis()));
+                    denials.put(arrival, new Denial("kick-internal", new Object[0], System.currentTimeMillis()));
                 } finally {
                     continuation.resume();
                 }
@@ -363,8 +527,9 @@ public final class VeylockVelocity {
     public void onLogin(LoginEvent event) {
         Player p = event.getPlayer();
         UUID id = p.getUniqueId();
-        Denial denial = denials.remove(id);
-        Resolved resolved = resolutions.remove(id);
+        Arrival arrival = new Arrival(id, p.getRemoteAddress());
+        Denial denial = denials.remove(arrival);
+        Resolved resolved = resolutions.remove(arrival);
         if (!ready) {
             event.setResult(ResultedEvent.ComponentResult.denied(kickText("kick-internal")));
             return;
@@ -394,24 +559,85 @@ public final class VeylockVelocity {
     public void onDisconnect(DisconnectEvent event) {
         Player p = event.getPlayer();
         AuthSession own = byConnection.remove(p);
+        Waiting w = waiting.remove(p);
+        if (w != null) w.finished(AuthResult.kick("kick-left"));
         if (runtime == null || own == null) return;
+        rememberServer(p, own);
 
         if (runtime.auth().session(p.getUniqueId()) == own) {
             welcomed.remove(p.getUniqueId());
             awaitingBackend.remove(p.getUniqueId());
+            freshOn.remove(p.getUniqueId());
         }
         runtime.auth().closeSession(own);
     }
 
     @Subscribe(order = PostOrder.LATE)
-    public void onChooseInitialServer(PlayerChooseInitialServerEvent event) {
-        if (!ready) return;
-        AuthSession s = runtime.auth().session(event.getPlayer().getUniqueId());
-        if (s != null && s.isAuthenticated()) return;
-        if (core.settings().authServers.isEmpty()) return;
-        RegisteredServer auth = pickAuthServer();
-        if (auth != null) event.setInitialServer(auth);
-        else log.warning("None of proxy.auth-servers " + core.settings().authServers + " exists in velocity.toml.");
+    public void onChooseInitialServer(PlayerChooseInitialServerEvent event, Continuation continuation) {
+        Player p = event.getPlayer();
+        AuthSession s = ready ? byConnection.get(p) : null;
+        if (s == null) {
+            continuation.resume();
+            return;
+        }
+        if (s.isAuthenticated()) {
+            arrive(event, s, continuation);
+            return;
+        }
+        if (!canUseWindows(p, s)) {
+            if (!core.settings().authServers.isEmpty()) {
+                RegisteredServer auth = pickAuthServer();
+                if (auth != null) event.setInitialServer(auth);
+                else log.warning("None of proxy.auth-servers " + core.settings().authServers + " exists in velocity.toml.");
+            }
+            continuation.resume();
+            return;
+        }
+        Waiting w = new Waiting(p, s);
+        s.finisher(w::finished);
+        waiting.put(p, w);
+        w.done.whenComplete((result, err) -> {
+            waiting.remove(p, w);
+            s.finisher(null);
+            try {
+                if (err == null && result.action() == AuthResult.Action.AUTHENTICATED && s.isAuthenticated()) {
+                    s.outcome(result);
+                    w.close();
+                    arrive(event, s, continuation);
+                    return;
+                }
+                String key = err == null && result.action() == AuthResult.Action.KICK ? result.key() : "kick-internal";
+                p.disconnect(Text.parse(runtime.msg(s, key, err == null ? result.args() : new Object[0])));
+            } catch (RuntimeException e) {
+                log.log(Level.WARNING, "The login window failed for " + p.getUsername(), e);
+                p.disconnect(kickText("kick-internal"));
+            }
+            continuation.resume();
+        });
+        try {
+            Locale locale = p.getEffectiveLocale();
+            if (locale != null) s.locale(locale);
+            runtime.windows().open(s, w);
+        } catch (RuntimeException e) {
+            log.log(Level.WARNING, "The login window failed for " + p.getUsername(), e);
+            w.finished(AuthResult.kick("kick-internal"));
+        }
+    }
+
+    private void arrive(PlayerChooseInitialServerEvent event, AuthSession s, Continuation continuation) {
+        lastServer(s).whenComplete((last, err) -> {
+            try {
+                RegisteredServer back = last == null ? null : proxy.getServer(last).orElse(null);
+                RegisteredServer chosen = event.getInitialServer().orElse(null);
+                if (back != null && !isAuthServer(back)) event.setInitialServer(back);
+                else if (chosen == null || isAuthServer(chosen)) {
+                    List<RegisteredServer> order = targets(null);
+                    if (!order.isEmpty()) event.setInitialServer(order.get(0));
+                }
+            } finally {
+                continuation.resume();
+            }
+        });
     }
 
     @Subscribe(order = PostOrder.LATE)
@@ -434,6 +660,11 @@ public final class VeylockVelocity {
             }
         } else if (!initial && st.blockServerSwitchBeforeLogin) {
             event.setResult(ServerPreConnectEvent.ServerResult.denied());
+        } else if (silentServers.getOrDefault(target.get().getServerInfo().getName(), 0L) > System.currentTimeMillis()) {
+            event.setResult(ServerPreConnectEvent.ServerResult.denied());
+            event.getPlayer().disconnect(s == null ? kickText("kick-internal") : Text.parse(runtime.msg(s, "kick-backend-missing")));
+        } else if (hold != null) {
+            hold.start(event.getPlayer());
         }
     }
 
@@ -442,13 +673,29 @@ public final class VeylockVelocity {
         if (!ready) return;
         Player p = event.getPlayer();
         AuthSession s = runtime.auth().session(p.getUniqueId());
+        String now = p.getCurrentServer().map(c -> c.getServerInfo().getName()).orElse("");
+        if (s != null && s.isAuthenticated()) {
+            String first = freshOn.putIfAbsent(p.getUniqueId(), now);
+            if (first != null && !first.equals(now)) freshOn.put(p.getUniqueId(), "");
+        }
         sendState(p, s);
+        links(p);
         if (s == null) return;
         if (welcomed.add(p.getUniqueId())) runtime.joined(s);
         else if (!s.isAuthenticated()) adapter.onLocked(s);
         if (!s.isAuthenticated() && core.settings().authServers.isEmpty()) {
             String server = p.getCurrentServer().map(c -> c.getServerInfo().getName()).orElse("?");
             awaitingBackend.put(p.getUniqueId(), new BackendWait(System.currentTimeMillis() + core.settings().backendCheckSeconds * 1000L, server));
+        }
+    }
+
+    private void links(Player p) {
+        Map<String, String> links = core.settings().serverLinks;
+        if (links.isEmpty() || p.getProtocolVersion().getProtocol() < 767) return;
+        try {
+            ProxyLinks.send(p, links, log);
+        } catch (RuntimeException | LinkageError e) {
+            log.log(Level.FINE, "Could not send the pause menu links", e);
         }
     }
 
@@ -462,6 +709,8 @@ public final class VeylockVelocity {
         Player p = sc.getPlayer();
         if (requested != null && p.getUniqueId().equals(requested)) {
             awaitingBackend.remove(requested);
+            silentServers.remove(sc.getServerInfo().getName());
+            release(p);
             sendState(p, runtime.auth().session(requested));
         }
     }
@@ -479,7 +728,10 @@ public final class VeylockVelocity {
         if (root.startsWith("veylock:")) root = root.substring("veylock:".length());
         if (s != null && allowedCommands.contains(root)) return;
         event.setResult(CommandExecuteEvent.CommandResult.denied());
-        if (s != null) p.sendMessage(Text.parse(runtime.msg(s, "blocked-command")));
+        if (s != null) {
+            String look = runtime.visualKey(s);
+            p.sendMessage(Text.parse(runtime.msg(s, look.equals("login") ? "blocked-command" : "blocked-command-" + look)));
+        }
     }
 
     @Subscribe(order = PostOrder.FIRST)
@@ -516,6 +768,7 @@ public final class VeylockVelocity {
             List<String> options = switch (canonical) {
                 case "email" -> List.of("add", "verify", "remove", "show", "recover", "reset");
                 case "discord" -> List.of("link", "unlink", "status");
+                case "2fa" -> List.of("setup", "confirm", "discord", "email", "off", "codes", "status");
                 default -> List.of();
             };
             List<String> out = new ArrayList<>();
@@ -528,7 +781,10 @@ public final class VeylockVelocity {
         @Override
         public void execute(Invocation invocation) {
             if (!ready) return;
-            runtime.adminCommand(new VelocitySender(invocation.source()), invocation.arguments());
+            String[] args = invocation.arguments();
+            VelocitySender sender = new VelocitySender(invocation.source());
+            runtime.adminCommand(sender, args);
+            if (args.length > 0 && args[0].equalsIgnoreCase("reload") && AuthRuntime.canUseAdmin(sender, "reload")) silentServers.clear();
         }
 
         @Override
@@ -619,21 +875,26 @@ public final class VeylockVelocity {
         public void onAuthenticated(AuthSession s) {
             awaitingBackend.remove(s.uuid);
             proxy.getPlayer(s.uuid).ifPresent(p -> {
+                release(p);
+                p.getCurrentServer().ifPresent(c -> freshOn.put(s.uuid, c.getServerInfo().getName()));
                 sendState(p, s);
                 if (!core.settings().authServers.isEmpty()) {
                     p.clearTitle();
-                    routeAfterLogin(p);
+                    routeAfterLogin(p, s);
                 }
             });
         }
 
         @Override
         public void onLocked(AuthSession s) {
-            if (core.settings().authServers.isEmpty() || !core.settings().lockTitle) return;
+            if (core.settings().authServers.isEmpty()) {
+                proxy.getPlayer(s.uuid).ifPresent(p -> sendState(p, s));
+                return;
+            }
+            if (!core.settings().lockTitle) return;
             proxy.getPlayer(s.uuid).ifPresent(p -> {
-                boolean login = s.state() == com.unknownofc.veylock.api.AuthState.NEED_LOGIN;
-                Title title = Title.title(Text.parse(runtime.msg(s, login ? "title-login" : "title-register")),
-                        Text.parse(runtime.msg(s, login ? "subtitle-login" : "subtitle-register")),
+                String look = runtime.visualKey(s);
+                Title title = Title.title(Text.parse(runtime.msg(s, "title-" + look)), Text.parse(runtime.msg(s, "subtitle-" + look)),
                         Title.Times.times(Duration.ZERO, Duration.ofSeconds(core.settings().loginTimeoutSeconds), Duration.ofMillis(500)));
                 p.showTitle(title);
             });
@@ -642,6 +903,34 @@ public final class VeylockVelocity {
         @Override
         public boolean allowed(UUID player, String permission) {
             return proxy.getPlayer(player).map(p -> p.getPermissionValue(permission) != com.velocitypowered.api.permission.Tristate.FALSE).orElse(false);
+        }
+
+        @Override
+        public boolean granted(UUID player, String permission) {
+            return proxy.getPlayer(player).map(p -> p.hasPermission(permission)).orElse(false);
+        }
+
+        @Override
+        public Windows.View view(AuthSession s) {
+            Player p = proxy.getPlayer(s.uuid).orElse(null);
+            if (p == null || !canUseWindows(p, s) || !DialogLink.inGame(p)) return null;
+            return new Windows.View() {
+                @Override
+                public void show(Window window) {
+                    dialogs.show(p, window);
+                }
+
+                @Override
+                public void close() {
+                    dialogs.clear(p);
+                }
+
+                @Override
+                public void finished(AuthResult result) {
+                    close();
+                    runtime.apply(s, result);
+                }
+            };
         }
 
         @Override

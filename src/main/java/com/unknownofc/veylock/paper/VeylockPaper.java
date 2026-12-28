@@ -6,16 +6,31 @@ import com.unknownofc.veylock.api.AccountType;
 import com.unknownofc.veylock.api.AuthState;
 import com.unknownofc.veylock.api.LoginMethod;
 import com.unknownofc.veylock.api.VeylockApi;
+import com.unknownofc.veylock.bukkit.Completions;
+import com.unknownofc.veylock.bukkit.LoginRefusal;
+import com.unknownofc.veylock.bukkit.PacketGuard;
+import com.unknownofc.veylock.bukkit.PremiumGate;
+import com.unknownofc.veylock.bukkit.ProxySettings;
+import com.unknownofc.veylock.bukkit.VeylockExpansion;
 import com.unknownofc.veylock.common.AuthRuntime;
 import com.unknownofc.veylock.common.BridgeProtocol;
+import com.unknownofc.veylock.common.ClientSupport;
 import com.unknownofc.veylock.common.FloodgateHook;
+import com.unknownofc.veylock.common.LogFilter;
+import com.unknownofc.veylock.common.LuckPermsHook;
+import com.unknownofc.veylock.common.MiniText;
 import com.unknownofc.veylock.common.PlatformAdapter;
 import com.unknownofc.veylock.common.Sender;
 import com.unknownofc.veylock.common.Text;
+import com.unknownofc.veylock.common.Windows;
 import com.unknownofc.veylock.core.VeylockCore;
 import com.unknownofc.veylock.core.auth.AuthSession;
+import com.unknownofc.veylock.core.auth.LoginContext;
 import com.unknownofc.veylock.core.config.Settings;
 import com.unknownofc.veylock.paper.api.VeylockLoginEvent;
+import net.kyori.adventure.key.Key;
+import net.kyori.adventure.sound.Sound;
+import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
@@ -28,17 +43,10 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.plugin.java.JavaPlugin;
-import org.yaml.snakeyaml.Yaml;
 
-import java.io.Reader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Level;
@@ -53,24 +61,42 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
     private LockManager lock;
     private FloodgateHook floodgate;
     private volatile PremiumGate gate;
+    private Tasks tasks;
+    private StandaloneListener standalone;
+    private WaitingPlace place;
+    private PacketGuard guard;
+    private LockListener lockListener;
+    private WindowSupport windows;
     private volatile boolean ready;
     private volatile Set<String> allowedWhileLocked = Set.of();
 
     @Override
     public void onEnable() {
         try {
+            tasks = Tasks.create(this);
             core = VeylockCore.configOnly(getDataFolder().toPath(), getLogger(), this::getResource);
-            mode = resolveMode(core.settings());
-            lock = new LockManager(this);
+            mode = ProxySettings.backend(core.settings(), getLogger()) ? Mode.BACKEND : Mode.STANDALONE;
+            place = new WaitingPlace(this);
+            guard = new PacketGuard(getLogger(), new PaperChannelHook());
+            guard.install();
+            lock = new LockManager(this, guard);
             floodgate = FloodgateHook.tryCreate(getClassLoader(), getLogger());
             FloodgateHook.checkPrefixes(floodgate, core.settings(), getLogger());
             if (mode == Mode.STANDALONE) {
                 core.startServices(getClassLoader(), true);
+                if (ProxySettings.bungeeCord(getLogger())) {
+                    core.auth().forgeableAddresses(true);
+                    getLogger().warning(ProxySettings.warning());
+                }
                 runtime = new AuthRuntime(core, new Adapter(), getClassLoader());
                 VeylockApi.Holder.register(runtime);
-                getServer().getPluginManager().registerEvents(new StandaloneListener(this), this);
+                standalone = new StandaloneListener(this);
+                getServer().getPluginManager().registerEvents(standalone, this);
+                getServer().getPluginManager().registerEvents(spawnListener(), this);
+                windows = createWindows();
+                if (windows != null) getServer().getPluginManager().registerEvents(windows, this);
                 lock.visuals(new StandaloneVisuals());
-                LogFilter.install(getLogger());
+                LogFilter.install(this::settings, this::notLoggedIn, getLogger());
                 if (Bukkit.getOnlineMode()) {
                     getLogger().info("server.properties has online-mode=true: every Java player is verified by Mojang and logged in automatically.");
                 } else if (core.settings().verifyWithoutProxy) {
@@ -84,14 +110,21 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
                 getServer().getPluginManager().registerEvents(backend, this);
                 lock.visuals(backend.visuals());
             }
-            getServer().getPluginManager().registerEvents(new LockListener(this, lock), this);
+            lockListener = new LockListener(this, lock);
+            getServer().getPluginManager().registerEvents(lockListener, this);
+            getServer().getPluginManager().registerEvents(place, this);
+            place.checkConfig();
             registerCommands();
             hookPlaceholderApi();
-            getServer().getScheduler().runTaskTimer(this, this::tick, 20L, 20L);
+            LuckPermsHook.install(getClassLoader(), this, this::settings, getLogger());
+            applyLinks();
+            tasks.timer(this::tick, 20L, 20L);
             ready = true;
+            restarted();
             getLogger().info("Veylock " + VeylockCore.VERSION + " by " + AuthRuntime.AUTHOR + " (" + AuthRuntime.WEBSITE + ")");
             getLogger().info("Veylock " + VeylockCore.VERSION + " enabled in " + mode + " mode"
-                    + (mode == Mode.STANDALONE ? " | storage: " + core.auth().store().describe() : ""));
+                    + (mode == Mode.STANDALONE ? " | storage: " + core.auth().store().describe()
+                    + " | login window: " + (windows == null ? "not available on this version (chat commands are used)" : core.settings().loginWindow ? "on (Minecraft 1.21.6+ clients)" : "off") : ""));
             if (mode == Mode.STANDALONE && gate == null && !Bukkit.getOnlineMode()) {
                 getLogger().info("Premium auto-login is off on this standalone server: use the Veylock Velocity proxy,"
                         + " or set premium.verify-without-proxy: true (Mojang verification on this server).");
@@ -109,10 +142,69 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
         PremiumGate g = gate;
         gate = null;
         if (g != null) g.uninstall();
-        if (lock != null) lock.unlockAll();
+        if (windows != null) windows.shutdown();
+        if (lock != null) lock.shutdown();
+        if (guard != null) guard.uninstall();
         if (core != null) core.shutdown();
         VeylockApi.Holder.unregister(runtime);
         VeylockApi.Holder.unregister(backend);
+    }
+
+    private void restarted() {
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (mode == Mode.BACKEND) backend.onJoin(p);
+            else p.kick(Text.parse(messageFor(p, "kick-restarting")));
+        }
+    }
+
+    private static boolean present(String... classes) {
+        try {
+            for (String c : classes) Class.forName(c, false, VeylockPaper.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException | LinkageError e) {
+            return false;
+        }
+    }
+
+    private Listener spawnListener() {
+        return present("io.papermc.paper.event.player.AsyncPlayerSpawnLocationEvent") ? new AsyncSpawnListener(this) : new SpawnListener(this);
+    }
+
+    private WindowSupport createWindows() {
+        if (!present("io.papermc.paper.event.connection.configuration.AsyncPlayerConnectionConfigureEvent",
+                "io.papermc.paper.event.player.PlayerCustomClickEvent", "io.papermc.paper.dialog.Dialog")) return null;
+        try {
+            return new PaperWindows(this, ClientSupport.detect(getClassLoader()));
+        } catch (RuntimeException | LinkageError e) {
+            getLogger().warning("The login window cannot be used on this server version (" + e + "): players log in with chat commands.");
+            return null;
+        }
+    }
+
+    private boolean notLoggedIn(String name) {
+        AuthSession s = core.auth().sessionByName(name);
+        return s != null && !s.isAuthenticated();
+    }
+
+    private void applyLinks() {
+        if (!present("org.bukkit.ServerLinks")) return;
+        try {
+            LinkMenu.apply(core.settings(), getLogger());
+        } catch (RuntimeException | LinkageError e) {
+            getLogger().warning("Could not set the pause menu links: " + e);
+        }
+    }
+
+    Tasks tasks() {
+        return tasks;
+    }
+
+    StandaloneListener standalone() {
+        return standalone;
+    }
+
+    WaitingPlace place() {
+        return place;
     }
 
     private static final class FailSafe implements Listener {
@@ -123,11 +215,11 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
     }
 
     private void startPremiumGate() {
-        if (velocityForwardingEnabled()) {
+        if (ProxySettings.velocity(getLogger())) {
             getLogger().severe("premium.verify-without-proxy stays OFF: Velocity forwarding is enabled in Paper's config (this server is meant to run behind a proxy).");
             return;
         }
-        if (bungeeCordEnabled()) {
+        if (ProxySettings.bungeeCord(getLogger())) {
             getLogger().severe("premium.verify-without-proxy stays OFF: spigot.yml has settings.bungeecord: true, which lets any client fake its UUID"
                     + " when there is no proxy in front. Set it to false on a server players join directly.");
             return;
@@ -135,9 +227,10 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
         try {
             Object craftServer = Bukkit.getServer();
             Object minecraftServer = craftServer.getClass().getMethod("getServer").invoke(craftServer);
-            LoginInternals nms = LoginInternals.resolve(minecraftServer, minecraftServer.getClass().getClassLoader());
-            PremiumGate g = new PremiumGate(core.auth(), nms, getLogger());
+            LoginInternals nms = LoginInternals.resolve(minecraftServer, minecraftServer.getClass().getClassLoader(), Bukkit.getMinecraftVersion());
+            PremiumGate g = new PremiumGate(core.auth(), nms, getLogger(), new PaperChannelHook());
             g.notifier(runtime::notifyAdmins);
+            g.explain(LoginRefusal.find(craftServer, "net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket", "net.minecraft.network.protocol.login.PacketLoginOutDisconnect"), this::rejoinHint);
             g.install();
             gate = g;
             core.auth().standalone(false);
@@ -150,56 +243,20 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
         }
     }
 
+    private String rejoinHint(LoginContext login) {
+        String hint = runtime.rejoinHint(login);
+        return hint == null ? null : MiniText.legacy(hint);
+    }
+
     PremiumGate gate() {
         return gate;
-    }
-
-    @SuppressWarnings("unchecked")
-    private boolean bungeeCordEnabled() {
-        Path p = Path.of("spigot.yml");
-        if (!Files.exists(p)) return false;
-        try (Reader r = Files.newBufferedReader(p, StandardCharsets.UTF_8)) {
-            Object root = new Yaml().load(r);
-            return root instanceof Map<?, ?> m && m.get("settings") instanceof Map<?, ?> sm && Boolean.TRUE.equals(sm.get("bungeecord"));
-        } catch (Exception e) {
-            getLogger().warning("Could not read spigot.yml (" + e + "): assuming bungeecord is enabled, premium.verify-without-proxy stays off");
-            return true;
-        }
-    }
-
-    private Mode resolveMode(Settings s) {
-        if (s.paperMode == Settings.PaperMode.BACKEND) return Mode.BACKEND;
-        if (s.paperMode == Settings.PaperMode.STANDALONE) return Mode.STANDALONE;
-        if (velocityForwardingEnabled()) {
-            getLogger().info("Velocity forwarding is enabled in Paper's config: running in backend mode.");
-            return Mode.BACKEND;
-        }
-        return Mode.STANDALONE;
-    }
-
-    @SuppressWarnings("unchecked")
-    private boolean velocityForwardingEnabled() {
-        for (String file : List.of("config/paper-global.yml", "config/paper.yml", "paper.yml")) {
-            Path p = Path.of(file);
-            if (!Files.exists(p)) continue;
-            try (Reader r = Files.newBufferedReader(p, StandardCharsets.UTF_8)) {
-                Object root = new Yaml().load(r);
-                if (!(root instanceof Map<?, ?> m)) continue;
-                Object proxies = m.get("proxies");
-                if (proxies instanceof Map<?, ?> pm && pm.get("velocity") instanceof Map<?, ?> vm && Boolean.TRUE.equals(vm.get("enabled"))) return true;
-                Object settings = m.get("settings");
-                if (settings instanceof Map<?, ?> sm && sm.get("velocity-support") instanceof Map<?, ?> vs && Boolean.TRUE.equals(vs.get("enabled"))) return true;
-            } catch (Exception e) {
-                getLogger().fine("Could not read " + file + ": " + e);
-            }
-        }
-        return false;
     }
 
     private void tick() {
         try {
             if (!ready) return;
             if (runtime != null) runtime.tick();
+            if (standalone != null) standalone.cleanup();
             PremiumGate g = gate;
             if (g != null) g.cleanup();
             if (backend != null) backend.tick();
@@ -209,10 +266,18 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
         }
     }
 
+    private void reloaded() {
+        place.checkConfig();
+        applyLinks();
+        Set<String> allowed = new HashSet<>(allowedWhileLocked);
+        allowed.addAll(settings().allowedCommands);
+        allowedWhileLocked = Set.copyOf(allowed);
+    }
+
     private void hookPlaceholderApi() {
         if (getServer().getPluginManager().getPlugin("PlaceholderAPI") == null) return;
         try {
-            PlaceholderRegistrar.register(this);
+            VeylockExpansion.hook();
             getLogger().info("PlaceholderAPI hooked: %veylock_authenticated%, %veylock_type%, %veylock_method%");
         } catch (Throwable t) {
             getLogger().warning("Could not register PlaceholderAPI placeholders: " + t);
@@ -264,13 +329,36 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
         p.sendMessage(Text.parse(messageFor(p, key)));
     }
 
-    void runSync(Runnable r) {
-        if (Bukkit.isPrimaryThread()) r.run();
-        else if (isEnabled()) Bukkit.getScheduler().runTask(this, r);
+    String blockedCommandKey(Player p) {
+        AuthSession s = runtime == null ? null : runtime.auth().session(p.getUniqueId());
+        if (s == null || s.state() == AuthState.NEED_LOGIN) return "blocked-command";
+        return "blocked-command-" + runtime.visualKey(s);
     }
 
-    void fireLoginEvent(Player p, AccountType type, LoginMethod method) {
+    void loggedIn(Player p, AccountType type, LoginMethod method, boolean here) {
+        if (!p.isOnline()) return;
         Bukkit.getPluginManager().callEvent(new VeylockLoginEvent(p, type, method));
+        if (!here) return;
+        Settings s = settings();
+        if (method == LoginMethod.REGISTER) Actions.run(this, p, s.afterRegisterActions);
+        Actions.run(this, p, s.afterLoginActions);
+    }
+
+    boolean hidesCommands(UUID id) {
+        return mode == Mode.BACKEND ? backend.waiting(id) : lock.isLocked(id) || standalone.waiting(id, null);
+    }
+
+    void lockWaiting(Player p) {
+        lock.lock(p, true);
+        place.joinedLocked(p);
+    }
+
+    void unlockAndAnnounce(Player p) {
+        Component held = lock.unlock(p);
+        place.release(p);
+        lockListener.announced(p.getUniqueId());
+        lockListener.showCommands(p);
+        if (held != null) Bukkit.getServer().sendMessage(held);
     }
 
     private void registerCommands() {
@@ -278,10 +366,11 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
         if (mode == Mode.STANDALONE) {
             allowed.addAll(settings().loginAliases);
             allowed.addAll(settings().registerAliases);
-            allowed.addAll(List.of("login", "l", "log", "register", "reg", "email"));
+            allowed.addAll(List.of("login", "l", "log", "register", "reg", "email", "2fa", "twofactor"));
         }
+        allowed.addAll(settings().allowedCommands);
         allowedWhileLocked = Set.copyOf(allowed);
-        for (String name : List.of("login", "register", "changepassword", "logout", "unregister", "premium", "cracked", "email", "discord", "veylock")) {
+        for (String name : List.of("login", "register", "changepassword", "logout", "unregister", "premium", "cracked", "email", "discord", "2fa", "account", "veylock")) {
             PluginCommand cmd = getCommand(name);
             if (cmd == null) {
                 getLogger().warning("Command /" + name + " missing from plugin.yml");
@@ -302,6 +391,7 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
         if (name.equals("veylock")) {
             if (mode == Mode.STANDALONE) {
                 runtime.adminCommand(new PaperSender(sender), args);
+                if (args.length > 0 && args[0].equalsIgnoreCase("reload")) reloaded();
             } else if (!AuthRuntime.isAnyAdmin(new PaperSender(sender))) {
                 sender.sendMessage(Text.parse(core.messages().format(core.messages().defaultLanguage(), "about",
                         "version", VeylockCore.VERSION, "author", AuthRuntime.AUTHOR, "website", AuthRuntime.WEBSITE)));
@@ -309,6 +399,7 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
                 try {
                     core.reload();
                     backend.reloadSecret();
+                    reloaded();
                     sender.sendMessage(Text.parse(core.messages().format(core.messages().defaultLanguage(), "admin-reloaded")));
                 } catch (Exception e) {
                     sender.sendMessage(Text.parse(core.messages().format(core.messages().defaultLanguage(), "admin-reload-failed", "error", String.valueOf(e.getMessage()))));
@@ -332,26 +423,10 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        if (args.length != 1) return List.of();
-        String typed = args[0].toLowerCase(Locale.ROOT);
-        List<String> options = switch (command.getName().toLowerCase(Locale.ROOT)) {
-            case "email" -> List.of("add", "verify", "remove", "show", "recover", "reset");
-            case "discord" -> List.of("link", "unlink", "status");
-            case "veylock" -> {
-                List<String> subs = new ArrayList<>(List.of("about"));
-                PaperSender ps = new PaperSender(sender);
-                if (AuthRuntime.isAnyAdmin(ps)) subs.add("help");
-                for (String sub : AuthRuntime.ADMIN_SUBCOMMANDS) if (AuthRuntime.canUseAdmin(ps, sub)) subs.add(sub);
-                yield subs;
-            }
-            default -> List.of();
-        };
-        List<String> out = new ArrayList<>();
-        for (String o : options) if (o.startsWith(typed)) out.add(o);
-        return out;
+        return Completions.of(command.getName(), args, new PaperSender(sender));
     }
 
-    private static final class PaperSender implements Sender {
+    private final class PaperSender implements Sender {
         private final CommandSender sender;
 
         PaperSender(CommandSender sender) {
@@ -375,8 +450,8 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
 
         @Override
         public void send(String miniMessage) {
-            if (Bukkit.isPrimaryThread()) sender.sendMessage(Text.parse(miniMessage));
-            else Bukkit.getScheduler().runTask(Bukkit.getPluginManager().getPlugin("Veylock"), () -> sender.sendMessage(Text.parse(miniMessage)));
+            if (sender instanceof Player p) tasks.player(p, () -> p.sendMessage(Text.parse(miniMessage)));
+            else tasks.global(() -> sender.sendMessage(Text.parse(miniMessage)));
         }
 
         @Override
@@ -386,21 +461,20 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
     }
 
     private final class Adapter implements PlatformAdapter {
+        private void with(UUID player, java.util.function.Consumer<Player> action) {
+            Player p = Bukkit.getPlayer(player);
+            if (p != null) tasks.player(p, () -> action.accept(p));
+        }
+
         @Override
         public void send(UUID player, String miniMessage) {
             if (miniMessage == null || miniMessage.isEmpty()) return;
-            runSync(() -> {
-                Player p = Bukkit.getPlayer(player);
-                if (p != null) p.sendMessage(Text.parse(miniMessage));
-            });
+            with(player, p -> p.sendMessage(Text.parse(miniMessage)));
         }
 
         @Override
         public void kick(UUID player, String miniMessage) {
-            runSync(() -> {
-                Player p = Bukkit.getPlayer(player);
-                if (p != null) p.kick(Text.parse(miniMessage));
-            });
+            with(player, p -> p.kick(Text.parse(miniMessage)));
         }
 
         @Override
@@ -421,19 +495,17 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
 
         @Override
         public void onAuthenticated(AuthSession s) {
-            runSync(() -> {
-                Player p = Bukkit.getPlayer(s.uuid);
-                if (p == null) return;
-                lock.unlock(p);
-                fireLoginEvent(p, s.bedrock ? AccountType.BEDROCK : s.type(), s.method());
+            with(s.uuid, p -> {
+                unlockAndAnnounce(p);
+                loggedIn(p, s.bedrock ? AccountType.BEDROCK : s.type(), s.method(), true);
             });
         }
 
         @Override
         public void onLocked(AuthSession s) {
-            runSync(() -> {
-                Player p = Bukkit.getPlayer(s.uuid);
-                if (p != null) lock.lock(p, true);
+            with(s.uuid, p -> {
+                if (lock.isLocked(p.getUniqueId())) lock.refresh(p);
+                else lockWaiting(p);
             });
         }
 
@@ -444,41 +516,74 @@ public final class VeylockPaper extends JavaPlugin implements CommandExecutor, T
         }
 
         @Override
+        public boolean granted(UUID player, String permission) {
+            return allowed(player, permission);
+        }
+
+        @Override
+        public void run(UUID player, Runnable task) {
+            with(player, p -> task.run());
+        }
+
+        @Override
+        public Windows.View view(AuthSession session) {
+            return windows == null ? null : windows.view(session);
+        }
+
+        @Override
+        public void sound(UUID player, boolean good) {
+            if (!settings().lockSounds) return;
+            with(player, p -> p.playSound(good ? GOOD : BAD));
+        }
+
+        @Override
         public void notifyAdmins(String miniMessage) {
             if (miniMessage == null || miniMessage.isEmpty()) return;
-            runSync(() -> {
-                for (Player p : Bukkit.getOnlinePlayers()) {
+            for (Player p : Bukkit.getOnlinePlayers()) {
+                tasks.player(p, () -> {
                     if (p.hasPermission(AuthRuntime.NOTIFY_PERMISSION)) p.sendMessage(Text.parse(miniMessage));
-                }
-            });
+                });
+            }
         }
     }
+
+    private static final Sound GOOD = Sound.sound(Key.key("minecraft", "entity.experience_orb.pickup"), Sound.Source.MASTER, 0.6f, 1.1f);
+    private static final Sound BAD = Sound.sound(Key.key("minecraft", "block.note_block.bass"), Sound.Source.MASTER, 0.6f, 0.7f);
 
     private final class StandaloneVisuals implements LockManager.Visuals {
         private AuthSession session(Player p) {
             return runtime.auth().session(p.getUniqueId());
         }
 
-        private boolean login(Player p) {
+        @Override
+        public String look(Player p) {
+            return runtime.visualKey(session(p));
+        }
+
+        private String text(Player p, String kind) {
             AuthSession s = session(p);
-            return s != null && s.state() == AuthState.NEED_LOGIN;
+            long left = s == null ? 0 : s.secondsLeft(settings().loginTimeoutSeconds);
+            return messageFor(p, kind + runtime.visualKey(s), "seconds", left);
         }
 
         @Override
         public String title(Player p) {
-            return messageFor(p, login(p) ? "title-login" : "title-register");
+            return text(p, "title-");
         }
 
         @Override
         public String subtitle(Player p) {
-            return messageFor(p, login(p) ? "subtitle-login" : "subtitle-register");
+            return text(p, "subtitle-");
         }
 
         @Override
         public String bossbar(Player p) {
-            AuthSession s = session(p);
-            long left = s == null ? 0 : s.secondsLeft(settings().loginTimeoutSeconds);
-            return messageFor(p, login(p) ? "bossbar-login" : "bossbar-register", "seconds", left);
+            return text(p, "bossbar-");
+        }
+
+        @Override
+        public String actionbar(Player p) {
+            return text(p, "actionbar-");
         }
 
         @Override

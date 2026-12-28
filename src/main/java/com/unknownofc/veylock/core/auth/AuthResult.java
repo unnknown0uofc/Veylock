@@ -3,7 +3,7 @@
 package com.unknownofc.veylock.core.auth;
 
 public record AuthResult(boolean success, String key, Object[] args, Action action) {
-    public enum Action { NONE, AUTHENTICATED, KICK }
+    public enum Action { NONE, AUTHENTICATED, STEP, KICK }
 
     public static AuthResult ok(String key, Object... args) {
         return new AuthResult(true, key, args, Action.NONE);
@@ -11,6 +11,10 @@ public record AuthResult(boolean success, String key, Object[] args, Action acti
 
     public static AuthResult authenticated(String key, Object... args) {
         return new AuthResult(true, key, args, Action.AUTHENTICATED);
+    }
+
+    public static AuthResult step(String key, Object... args) {
+        return new AuthResult(true, key, args, Action.STEP);
     }
 
     public static AuthResult fail(String key, Object... args) {

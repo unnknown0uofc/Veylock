@@ -182,6 +182,89 @@ public final class Importer {
         }));
     }
 
+    private record Foreign(String name, UUID serverUuid, UUID premiumUuid, boolean premium, String hash, String ip, long lastSeen,
+                           long created, String email, String discord) {
+    }
+
+    private static long time(ResultSet rs, Set<String> cols, String col) throws SQLException {
+        if (!cols.contains(col)) return 0;
+        String raw = rs.getString(col);
+        if (raw == null || raw.isBlank()) return 0;
+        if (raw.trim().matches("[0-9]{1,18}")) {
+            long v = Long.parseLong(raw.trim());
+            return v < 100_000_000_000L ? v * 1000 : v;
+        }
+        try {
+            Timestamp t = rs.getTimestamp(col);
+            return t == null ? 0 : t.getTime();
+        } catch (SQLException | IllegalArgumentException e) {
+            return 0;
+        }
+    }
+
+    public static CompletableFuture<Report> importNLogin(AuthService auth, Settings s, Path dataFolder, Source src, ClassLoader loader, Logger log) {
+        return CompletableFuture.supplyAsync(() -> {
+            List<Foreign> rows = new ArrayList<>();
+            String table = src.table == null || src.table.isBlank() ? "nlogin" : src.table;
+            if (!table.matches("[A-Za-z0-9_]+")) throw new IllegalArgumentException("bad table name");
+            try (Connection c = connect(src, dataFolder, s, loader, log); Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT * FROM " + table)) {
+                Set<String> cols = columns(rs.getMetaData());
+                while (rs.next()) {
+                    String name = str(rs, cols, "last_name");
+                    if (name == null || str(rs, cols, "bedrock_id") != null) continue;
+                    UUID mojang = UuidUtil.parse(str(rs, cols, "mojang_id"));
+                    String premium = str(rs, cols, "premium");
+                    boolean isPremium = mojang != null && (premium == null || !premium.equals("0") && !premium.equalsIgnoreCase("false"));
+                    rows.add(new Foreign(name, UuidUtil.parse(str(rs, cols, "unique_id")), mojang, isPremium, str(rs, cols, "password"),
+                            str(rs, cols, "last_ip"), time(rs, cols, "last_seen"), time(rs, cols, "creation_date"), str(rs, cols, "email"),
+                            str(rs, cols, "discord")));
+                }
+            } catch (Exception e) {
+                throw new RuntimeException(e.getMessage(), e);
+            }
+            return rows;
+        }, java.util.concurrent.ForkJoinPool.commonPool()).thenCompose(rows -> auth.withStore(st -> applyForeign(auth, st, rows)));
+    }
+
+    private static Report applyForeign(AuthService auth, AccountStore st, List<Foreign> rows) throws StorageException {
+        int imported = 0, skipped = 0, invalid = 0, unsupported = 0;
+        for (Foreign r : rows) {
+            if (!auth.validName(r.name)) {
+                invalid++;
+                continue;
+            }
+            String stored = r.premium ? r.name : auth.offlineName(r.name);
+            if (stored.length() > 16) stored = r.name;
+            String lower = stored.toLowerCase(Locale.ROOT);
+            if (st.findByName(lower) != null || r.premium && st.findByPremiumUuid(r.premiumUuid) != null) {
+                skipped++;
+                continue;
+            }
+            Account a = new Account();
+            a.type = r.premium ? AccountType.PREMIUM : AccountType.CRACKED;
+            a.name = stored;
+            a.nameLower = lower;
+            a.premiumUuid = r.premium ? r.premiumUuid : null;
+            a.serverUuid = r.serverUuid != null && st.findByServerUuid(r.serverUuid) == null ? r.serverUuid
+                    : auth.pickServerUuid(st, a.type, r.name, r.premiumUuid);
+            a.passwordHash = r.hash;
+            if (r.hash != null && PasswordHasher.detect(r.hash) == PasswordHasher.Format.UNKNOWN) unsupported++;
+            if (r.email != null && EmailService.validEmail(r.email)) a.email = r.email;
+            if (r.discord != null && r.discord.matches("[0-9]{5,25}")) a.discordId = r.discord;
+            a.registeredAt = r.created > 0 ? r.created : System.currentTimeMillis();
+            a.lastLoginAt = r.lastSeen;
+            a.lastIp = r.ip;
+            try {
+                st.insert(a);
+                imported++;
+            } catch (DuplicateKeyException e) {
+                skipped++;
+            }
+        }
+        return new Report(imported, 0, skipped, invalid, unsupported);
+    }
+
     private static Connection connect(Source src, Path dataFolder, Settings s, ClassLoader loader, Logger log) throws Exception {
         Path libs = dataFolder.resolve("libs");
         if (src.sqlite) {

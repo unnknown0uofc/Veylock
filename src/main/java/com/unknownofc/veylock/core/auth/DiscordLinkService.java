@@ -8,7 +8,6 @@ import com.unknownofc.veylock.core.util.ExpiringMap;
 
 import java.security.SecureRandom;
 import java.util.List;
-import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -63,6 +62,7 @@ public final class DiscordLinkService {
     public CompletableFuture<AuthResult> createCode(AuthSession session) {
         if (!available) return AuthService.done(AuthResult.fail("discord-disabled"));
         if (!session.isAuthenticated() || session.accountId() == null) return AuthService.done(AuthResult.fail("not-logged-in"));
+        if (session.automatic()) return AuthService.done(AuthResult.fail("confirm-first"));
         long id = session.accountId();
         Settings s = auth.settings();
         return auth.db(st -> {
@@ -120,6 +120,7 @@ public final class DiscordLinkService {
             Account acc = st.findById(id);
             if (acc == null) return AuthResult.kick("kick-account-gone");
             if (acc.discordId == null) return AuthResult.fail("discord-not-linked");
+            if (TwoFactorService.guarded(acc, TwoFactorService.Method.DISCORD)) return AuthResult.fail("2fa-turn-off-first", "method", "discord");
             acc.discordId = null;
             st.update(acc);
             return AuthResult.ok("discord-unlinked");
@@ -142,11 +143,12 @@ public final class DiscordLinkService {
             Account acc = st.findById(p.accountId());
             if (acc == null) return Reply.of("discord-reply-invalid");
             if (discordId.equals(acc.discordId)) return Reply.of("discord-reply-linked", "player", acc.name);
+            if (acc.discordId != null) return Reply.of("discord-reply-invalid");
             List<Account> already = st.findByDiscordId(discordId);
             if (already.size() >= s.maxAccountsPerDiscord) return Reply.of("discord-reply-limit", "max", s.maxAccountsPerDiscord);
             acc.discordId = discordId;
             st.update(acc);
-            auth.log.info("[Veylock] " + acc.name + " linked Discord account " + discordId);
+            auth.log.info(acc.name + " linked Discord account " + discordId);
             try {
                 listener.linked(p.player(), acc.name, discordName);
             } catch (RuntimeException ignored) {
@@ -162,6 +164,9 @@ public final class DiscordLinkService {
             if (linked.isEmpty()) return Reply.of("discord-reply-none");
             StringBuilder names = new StringBuilder();
             for (Account a : linked) {
+                if (TwoFactorService.guarded(a, TwoFactorService.Method.DISCORD)) return Reply.of("discord-reply-guarded", "player", a.name);
+            }
+            for (Account a : linked) {
                 a.discordId = null;
                 st.update(a);
                 if (!names.isEmpty()) names.append(", ");
@@ -176,6 +181,7 @@ public final class DiscordLinkService {
             Account a = st.findById(acc.id);
             if (a == null) return AuthResult.fail("admin-not-found", "name", acc.name);
             a.discordId = null;
+            TwoFactorService.clear(a, TwoFactorService.Method.DISCORD);
             st.update(a);
             return AuthResult.ok("admin-discord-unlinked", "name", a.name);
         }).exceptionally(t -> auth.failure(t, "admin discord"));

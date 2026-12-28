@@ -14,4 +14,5 @@ public interface Player extends CommandSource, InboundConnection, ChannelMessage
   Optional<ServerConnection> getCurrentServer();
   ConnectionRequestBuilder createConnectionRequest(RegisteredServer server);
   void disconnect(Component reason);
+  void setServerLinks(java.util.List<com.velocitypowered.api.util.ServerLink> links);
 }

@@ -223,6 +223,11 @@ public final class Json {
         sb.append('"');
     }
 
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> object(Map<?, ?> m) {
+        return (Map<String, Object>) m;
+    }
+
     public static String str(Map<String, Object> m, String key) {
         Object o = m.get(key);
         return o == null ? null : o.toString();
